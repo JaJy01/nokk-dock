@@ -1,0 +1,26 @@
+//! NOKK in Rust: la barra in alto (notch) e la finestra «Chiedi a NOKK».
+//!
+//!     dock-rs                     barra compatta, si apre al passaggio del mouse
+//!     dock-rs --ask-window        finestra di richiesta
+//!     dock-rs --opaque            senza trasparenza (server senza compositor)
+//!
+//! La configurazione è `dock.json` (XDG su Linux, APPDATA su Windows).
+
+mod api;
+mod ask;
+mod capture;
+mod data;
+mod dock;
+mod native;
+
+/// Su Windows i controlli media passano da PowerShell e WinRT.
+#[cfg(windows)]
+mod media_windows;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--ask-window") {
+        return ask::run();
+    }
+    dock::run(args.iter().any(|arg| arg == "--opaque"))
+}

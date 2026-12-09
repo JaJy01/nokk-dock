@@ -1,0 +1,2499 @@
+//! La barra: una pillola agganciata in alto che si apre in un pannello a schede.
+//!
+//! L'idea è quella delle notch di Nusa: da chiusa mostra solo l'essenziale
+//! (brano o meteo, ora, batteria), al passaggio del mouse si allarga e mostra
+//! le schede Musica, Meteo, Ora, Appunti e NOKK. Tutto disegnato con egui, senza
+//! immagini: forme, testi e angoli arrotondati veri.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Stroke, Vec2};
+use serde_json::Value;
+
+use crate::data::{self, Snapshot, WeatherSettings};
+
+const PANEL_RADIUS: u8 = 23;
+/// Misure di partenza, poi sovrascritte da `layout` in `dock.json`.
+const DEFAULT_COMPACT: Vec2 = Vec2::new(376.0, 46.0);
+const DEFAULT_EXPANDED: Vec2 = Vec2::new(560.0, 306.0);
+/// Margine trasparente attorno alla pillola: serve agli angoli arrotondati,
+/// così il bordo della finestra non taglia il disegno.
+const DEFAULT_MARGIN: f32 = 6.0;
+/// Quanto si aspetta prima di richiudersi quando il mouse esce.
+const COLLAPSE_AFTER: Duration = Duration::from_millis(450);
+/// Durata dell'apertura e della chiusura.
+const OPEN_TIME: f32 = 0.22;
+/// Quanto cresce il pannello quando mostra le impostazioni.
+const SETTINGS_EXTRA: f32 = 258.0;
+/// Versione e commit con cui è nato il binario (dal `build.rs`).
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const COMMIT: &str = match option_env!("NOKK_COMMIT") {
+    Some(value) => value,
+    None => "sconosciuto",
+};
+/// Da dove si guarda se il ramo è più avanti del binario.
+const UPDATE_URL: &str =
+    "https://api.github.com/repos/MrFranz2010/ai/commits?sha=nokk-dock-rs&per_page=1";
+
+/// Dove sta la barra in cima allo schermo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Anchor {
+    Left,
+    Center,
+    Right,
+}
+
+impl Anchor {
+    fn key(self) -> &'static str {
+        match self {
+            Anchor::Left => "left",
+            Anchor::Center => "center",
+            Anchor::Right => "right",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Anchor::Left => "Sinistra",
+            Anchor::Center => "Centro",
+            Anchor::Right => "Destra",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "left" => Anchor::Left,
+            "right" => Anchor::Right,
+            _ => Anchor::Center,
+        }
+    }
+}
+
+/// Misure della barra e dove si aggancia, da `layout` in `dock.json`.
+#[derive(Clone, Copy)]
+struct Layout {
+    compact: Vec2,
+    expanded: Vec2,
+    anchor: Anchor,
+    /// Pixels of transparent air between the drawing and the window edge.
+    margin: f32,
+    /// Distanza dal bordo superiore dello schermo, in forma pillola: il notch
+    /// nasce sempre attaccato.
+    top_gap: f32,
+    /// Si ritira quando un'altra finestra occupa tutto lo schermo.
+    auto_hide: bool,
+    /// Forma a notch: la barra nasce dal bordo dello schermo, con gli angoli
+    /// in alto squadrati, invece di restare una pillola staccata.
+    notch: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            compact: DEFAULT_COMPACT,
+            expanded: DEFAULT_EXPANDED,
+            anchor: Anchor::Center,
+            margin: DEFAULT_MARGIN,
+            top_gap: 0.0,
+            auto_hide: false,
+            notch: false,
+        }
+    }
+}
+
+impl Layout {
+    /// Spazio trasparente attorno al disegno: `margin` a sinistra, a destra e
+    /// in basso, più quello in alto tranne in forma notch, dove la barra nasce
+    /// dal bordo dello schermo. Serve agli angoli arrotondati e alla cornice,
+    /// non a rimpicciolire la barra.
+    fn air(&self) -> Vec2 {
+        let top = if self.notch { 0.0 } else { self.margin };
+        Vec2::new(self.margin * 2.0, self.margin + top)
+    }
+
+    /// Dimensione della finestra che contiene la pillola chiusa: il disegno
+    /// resta quello configurato (`compact`), il margine si aggiunge fuori.
+    fn compact_window(&self) -> Vec2 {
+        self.compact + self.air()
+    }
+
+    /// Come `compact_window`, per il pannello aperto.
+    fn expanded_window(&self) -> Vec2 {
+        self.expanded + self.air()
+    }
+
+    /// Coordinata superiore della finestra: la pillola può stare staccata dal
+    /// bordo dello schermo (`top_gap`), il notch ci nasce attaccato.
+    fn screen_y(&self) -> f32 {
+        if self.notch {
+            0.0
+        } else {
+            self.top_gap
+        }
+    }
+
+    fn from_config(root: &Value) -> Self {
+        let layout = root.get("layout");
+        let read = |key: &str, fallback: f32, min: f32, max: f32| -> f32 {
+            layout
+                .and_then(|section| section.get(key))
+                .and_then(Value::as_f64)
+                .map(|value| (value as f32).clamp(min, max))
+                .unwrap_or(fallback)
+        };
+        let read_bool = |key: &str, fallback: bool| -> bool {
+            layout
+                .and_then(|section| section.get(key))
+                .and_then(Value::as_bool)
+                .unwrap_or(fallback)
+        };
+        let compact = Vec2::new(
+            read("compact_width", DEFAULT_COMPACT.x, 280.0, 620.0),
+            read("compact_height", DEFAULT_COMPACT.y, 34.0, 72.0),
+        );
+        let expanded = Vec2::new(
+            read("panel_width", DEFAULT_EXPANDED.x, 420.0, 960.0).max(compact.x),
+            read("panel_height", DEFAULT_EXPANDED.y, 240.0, 640.0).max(compact.y + 90.0),
+        );
+        let anchor = layout
+            .and_then(|section| section.get("anchor"))
+            .and_then(Value::as_str)
+            .map(Anchor::from_key)
+            .unwrap_or(Anchor::Center);
+        Self {
+            compact,
+            expanded,
+            anchor,
+            margin: read("margin", DEFAULT_MARGIN, 0.0, 24.0),
+            top_gap: read("top_gap", 0.0, 0.0, 64.0),
+            auto_hide: read_bool("auto_hide", false),
+            notch: read_bool("notch", false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- schede
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Music,
+    Weather,
+    System,
+    Clock,
+    Clipboard,
+    Nokk,
+    /// Non sta nell'elenco `widgets`: si apre dall'ingranaggio in fondo al rail.
+    Settings,
+}
+
+impl Tab {
+    /// Le schede che si possono accendere e spegnere dalle impostazioni.
+    const WIDGETS: [Tab; 6] = [
+        Tab::Music,
+        Tab::Weather,
+        Tab::System,
+        Tab::Clock,
+        Tab::Clipboard,
+        Tab::Nokk,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Tab::Music => "music",
+            Tab::Weather => "weather",
+            Tab::System => "system",
+            Tab::Clock => "clock",
+            Tab::Clipboard => "clipboard",
+            Tab::Nokk => "nokk",
+            Tab::Settings => "settings",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Music => "Musica",
+            Tab::Weather => "Meteo",
+            Tab::System => "Sistema",
+            Tab::Clock => "Ora",
+            Tab::Clipboard => "Appunti",
+            Tab::Nokk => "NOKK",
+            Tab::Settings => "Impostazioni",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Tab::Music => "note",
+            Tab::Weather => "sun",
+            Tab::System => "cpu",
+            Tab::Clock => "clock",
+            Tab::Clipboard => "clipboard",
+            Tab::Nokk => "spark",
+            Tab::Settings => "gear",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "music" => Some(Tab::Music),
+            "weather" => Some(Tab::Weather),
+            "system" => Some(Tab::System),
+            "clock" => Some(Tab::Clock),
+            "clipboard" => Some(Tab::Clipboard),
+            "nokk" => Some(Tab::Nokk),
+            _ => None,
+        }
+    }
+}
+
+/// Preset del tema, nell'ordine mostrato nelle impostazioni.
+const THEMES: [(&str, &str); 5] = [
+    ("nokk", "Nokk"),
+    ("midnight", "Midnight"),
+    ("graphite", "Graphite"),
+    ("mint", "Mint"),
+    ("sand", "Sand"),
+];
+
+/// Colori d'accento proposti; `None` lascia quello del preset.
+const ACCENTS: [(Option<&str>, Color32, &str); 7] = [
+    (None, Color32::from_rgb(0x8a, 0x8a, 0x90), "automatico"),
+    (Some("#ffffff"), Color32::from_rgb(0xff, 0xff, 0xff), "bianco"),
+    (Some("#4f9dff"), Color32::from_rgb(0x4f, 0x9d, 0xff), "blu"),
+    (Some("#f0b429"), Color32::from_rgb(0xf0, 0xb4, 0x29), "ambra"),
+    (Some("#4fd1a5"), Color32::from_rgb(0x4f, 0xd1, 0xa5), "menta"),
+    (Some("#e8714a"), Color32::from_rgb(0xe8, 0x71, 0x4a), "arancio"),
+    (Some("#e26a9a"), Color32::from_rgb(0xe2, 0x6a, 0x9a), "rosa"),
+];
+
+/// Crea (o sistema) la sezione `key` di un oggetto JSON.
+fn section<'a>(root: &'a mut Value, key: &str) -> &'a mut Value {
+    if !root.is_object() {
+        *root = Value::Object(serde_json::Map::new());
+    }
+    let object = root.as_object_mut().expect("config è un oggetto");
+    let entry = object
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(serde_json::Map::new());
+    }
+    entry
+}
+
+/// Schede del pannello, nell'ordine dato da `widgets` (tutte se manca).
+fn tabs_from(root: &Value) -> Vec<Tab> {
+    let tabs: Vec<Tab> = root
+        .get("widgets")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(Tab::from_key)
+                .collect()
+        })
+        .unwrap_or_default();
+    if tabs.is_empty() {
+        Tab::WIDGETS.to_vec()
+    } else {
+        tabs
+    }
+}
+
+// ---------------------------------------------------------------- tema
+
+#[derive(Clone)]
+struct Palette {
+    panel: Color32,
+    soft: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    on_accent: Color32,
+}
+
+fn hex(value: &str, fallback: Color32) -> Color32 {
+    let text = value.trim().trim_start_matches('#');
+    if text.len() != 6 {
+        return fallback;
+    }
+    let parse = |range: std::ops::Range<usize>| u8::from_str_radix(&text[range], 16).ok();
+    match (parse(0..2), parse(2..4), parse(4..6)) {
+        (Some(r), Some(g), Some(b)) => Color32::from_rgb(r, g, b),
+        _ => fallback,
+    }
+}
+
+/// Quanto un colore è chiaro, da 0 (nero) a 1 (bianco).
+fn luminance(color: Color32) -> f32 {
+    (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) / 255.0
+}
+
+/// Curva morbida in entrata e in uscita: 0..1 verso 0..1.
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn prune(color: Color32, toward: Color32, amount: f32) -> Color32 {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
+    Color32::from_rgb(
+        mix(color.r(), toward.r()),
+        mix(color.g(), toward.g()),
+        mix(color.b(), toward.b()),
+    )
+}
+
+impl Palette {
+    /// Preset del dock con le eventuali sovrascritture di `theme.*`.
+    fn from_config(root: &Value) -> Self {
+        let preset = root
+            .get("theme")
+            .and_then(|theme| theme.get("preset"))
+            .and_then(Value::as_str)
+            .unwrap_or("nokk");
+        let base = match preset {
+            "midnight" => ("#070a10", "#0f141d", "#1d2532", "#eef2f8", "#7d8798", "#4f9dff", false),
+            "graphite" => ("#15161a", "#1e2026", "#2b2e36", "#eceef2", "#8b8f9a", "#f0b429", false),
+            "mint" => ("#0b1512", "#14211c", "#21342c", "#e6f2ec", "#87a294", "#4fd1a5", false),
+            "sand" => ("#efe9dd", "#fbf8f2", "#ddd5c6", "#221f1a", "#6d675c", "#b4643a", true),
+            _ => ("#000000", "#08080a", "#1d1d20", "#f5f5f7", "#8a8a90", "#ffffff", false),
+        };
+        let theme = root.get("theme");
+        let read = |key: &str, fallback: &str| -> String {
+            theme
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(fallback)
+                .to_owned()
+        };
+        let background = hex(&read("background", base.0), hex(base.0, Color32::BLACK));
+        let panel = hex(&read("panel", base.1), hex(base.1, Color32::BLACK));
+        let border = hex(&read("border", base.2), hex(base.2, Color32::BLACK));
+        let text = hex(&read("text", base.3), hex(base.3, Color32::WHITE));
+        let muted = hex(&read("muted", base.4), hex(base.4, Color32::GRAY));
+        let mut accent = hex(&read("accent", base.5), hex(base.5, Color32::WHITE));
+        let light = base.6;
+        // Un accento quasi dello stesso colore del pannello (per esempio nero
+        // su nero) farebbe sparire la scheda scelta e il pulsante play: viene
+        // schiarito verso il colore del testo.
+        if (luminance(accent) - luminance(panel)).abs() < 0.22 {
+            accent = prune(accent, text, 0.7);
+        }
+        // Testo dell'accento: quello, fra testo e sfondo, che si legge meglio.
+        let on_accent = if (luminance(accent) - luminance(background)).abs()
+            >= (luminance(accent) - luminance(text)).abs()
+        {
+            background
+        } else {
+            text
+        };
+        Self {
+            panel,
+            soft: prune(panel, text, if light { 0.05 } else { 0.06 }),
+            border,
+            text,
+            muted,
+            accent,
+            on_accent,
+        }
+    }
+
+    fn hover(&self) -> Color32 {
+        prune(self.soft, self.accent, 0.10)
+    }
+}
+
+// ---------------------------------------------------------------- app
+
+pub struct Dock {
+    palette: Palette,
+    snapshot: Snapshot,
+    inbox: std::sync::mpsc::Receiver<Snapshot>,
+    tab: Tab,
+    tabs: Vec<Tab>,
+    /// 0 = pillola, 1 = pannello aperto: è il valore che si anima.
+    open: f32,
+    /// Dove sta andando l'animazione.
+    target_open: bool,
+    /// 0 = altezza normale, 1 = altezza delle impostazioni.
+    settings_open: f32,
+    /// Ultima dimensione chiesta alla finestra.
+    size: Vec2,
+    /// Ultima ordinata chiesta alla finestra (distanza dal bordo dello schermo).
+    window_y: f32,
+    /// La barra è fuori schermo perché c'è un'app a tutto schermo.
+    hidden: bool,
+    /// Punto scelto sulla barra della musica mentre la si trascina.
+    seek_preview: Option<f32>,
+    /// Avvio con Windows: `None` finché non si è guardato nel registro.
+    autostart: Option<bool>,
+    autostart_checked: bool,
+    /// Esito del controllo aggiornamenti e canale da cui arriva.
+    update: Option<String>,
+    update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// Ultimo messaggio delle impostazioni (avvio automatico, ricarica).
+    notice: Option<String>,
+    left_at: Option<Instant>,
+    config_path: PathBuf,
+    api_ready: bool,
+    placed: bool,
+    /// Quando la finestra è stata ridimensionata l'ultima volta.
+    last_size: Instant,
+    /// Ultima stampa delle misure di diagnostica (`NOKK_DOCK_DEBUG=1`).
+    debug_at: Instant,
+    /// Raggio degli angoli da `theme.radius`.
+    radius: u8,
+    /// Copertina: indirizzo e texture già caricata.
+    art: Option<(String, egui::TextureHandle)>,
+    /// Misure della barra e aggancio, da `layout` in `dock.json`.
+    layout: Layout,
+    /// Configurazione così com'è su disco: le impostazioni la modificano.
+    root: Value,
+    /// Per dire al thread del meteo che la città è cambiata.
+    weather_tx: std::sync::mpsc::Sender<WeatherSettings>,
+    /// Testo in modifica nel campo della città.
+    city: String,
+    /// Quando è stato scritto `dock.json` l'ultima volta.
+    saved: Option<Instant>,
+}
+
+impl Dock {
+    fn new(cc: &eframe::CreationContext<'_>, config_path: PathBuf) -> Self {
+        let mut root: Value = std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        if !root.is_object() {
+            root = serde_json::json!({});
+        }
+        let palette = Palette::from_config(&root);
+        let weather = WeatherSettings::from_value(&root);
+        let city = weather.city.clone();
+        let tabs = tabs_from(&root);
+        let (inbox, weather_tx) = data::spawn(weather);
+        let api_ready = !crate::api::ApiConfig::from_value(&root).api_key.is_empty();
+        let layout = Layout::from_config(&root);
+        let radius = root
+            .get("theme")
+            .and_then(|theme| theme.get("radius"))
+            .and_then(Value::as_u64)
+            .map(|value| value.clamp(8, 34) as u8)
+            .unwrap_or(PANEL_RADIUS);
+
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.visuals.override_text_color = Some(palette.text);
+            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+            style.visuals.panel_fill = Color32::TRANSPARENT;
+        });
+
+        Self {
+            palette,
+            snapshot: Snapshot::default(),
+            inbox,
+            tab: tabs[0],
+            tabs,
+            open: 0.0,
+            target_open: false,
+            settings_open: 0.0,
+            size: layout.compact_window(),
+            window_y: 0.0,
+            hidden: false,
+            seek_preview: None,
+            autostart: None,
+            autostart_checked: false,
+            update: None,
+            update_rx: None,
+            notice: None,
+            left_at: None,
+            config_path,
+            api_ready,
+            placed: false,
+            last_size: Instant::now(),
+            debug_at: Instant::now(),
+            radius,
+            art: None,
+            layout,
+            root,
+            weather_tx,
+            city,
+            saved: None,
+        }
+    }
+
+    /// Cambia la destinazione dell'animazione: la finestra ci arriva da sola,
+    /// un fotogramma alla volta, senza scatti.
+    fn set_target(&mut self, open: bool) {
+        self.target_open = open;
+        if !open {
+            self.left_at = None;
+            // La pillola riassume una scheda vera, non le impostazioni.
+            if self.tab == Tab::Settings {
+                self.tab = self.tabs[0];
+            }
+        }
+    }
+
+    /// Dimensione del pannello aperto: le impostazioni hanno una riga in più.
+    fn open_size(&self) -> Vec2 {
+        let window = self.layout.expanded_window();
+        Vec2::new(
+            window.x,
+            window.y + SETTINGS_EXTRA * smooth(self.settings_open),
+        )
+    }
+
+    /// Dimensione piena della scheda aperta, senza animazione.
+    fn open_size_target(&self) -> Vec2 {
+        let window = self.layout.expanded_window();
+        Vec2::new(
+            window.x,
+            window.y
+                + if self.tab == Tab::Settings {
+                    SETTINGS_EXTRA
+                } else {
+                    0.0
+                },
+        )
+    }
+
+    /// Coordinata sinistra della finestra secondo l'aggancio scelto.
+    fn origin_x(&self, screen: f32, width: f32) -> f32 {
+        let free = (screen - width).max(0.0);
+        match self.layout.anchor {
+            Anchor::Left => 0.0,
+            Anchor::Right => free,
+            Anchor::Center => free * 0.5,
+        }
+    }
+
+    /// Dimensione della finestra per il punto in cui sta l'animazione.
+    fn frame_size(&self) -> Vec2 {
+        let t = smooth(self.open);
+        let opened = self.open_size();
+        let compact = self.layout.compact_window();
+        Vec2::new(
+            compact.x + (opened.x - compact.x) * t,
+            compact.y + (opened.y - compact.y) * t,
+        )
+    }
+
+    /// Raggio degli angoli del disegno: in forma notch i due in alto restano
+    /// squadrati, perché la barra nasce dal bordo dello schermo.
+    fn shape_radius(&self) -> CornerRadius {
+        let r = self.radius;
+        if self.layout.notch {
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r,
+                se: r,
+            }
+        } else {
+            CornerRadius::same(r)
+        }
+    }
+
+    /// Rettangolo della pillola (o del pannello) dentro la finestra: sta dalla
+    /// parte dell'aggancio, così anche se la finestra non ha ancora la misura
+    /// chiesta la pillola resta attaccata al bordo giusto invece di spostarsi.
+    fn panel_rect(&self, viewport: Rect) -> Rect {
+        place_panel(self.frame_size(), &self.layout, viewport)
+    }
+
+    /// Fa avanzare l'animazione e ridimensiona la finestra solo quando cambia
+    /// davvero: un resize a ogni fotogramma sarebbe un lampo.
+    fn animate(&mut self, ctx: &egui::Context) {
+        // Passo costante nel tempo, poi la curva morbida la dà `smooth`: così
+        // l'animazione dura sempre gli stessi millisecondi.
+        let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.05);
+        let step = dt / OPEN_TIME;
+        let open_goal = if self.target_open { 1.0 } else { 0.0 };
+        let height_goal = if self.tab == Tab::Settings { 1.0 } else { 0.0 };
+        let mut moving = false;
+        for (value, goal) in [
+            (&mut self.open, open_goal),
+            (&mut self.settings_open, height_goal),
+        ] {
+            if *value != goal {
+                *value = if *value < goal {
+                    (*value + step).min(goal)
+                } else {
+                    (*value - step).max(goal)
+                };
+                moving = true;
+            }
+        }
+        if moving {
+            ctx.request_repaint();
+        }
+
+        // La finestra passa subito alla misura piena e ci resta finché
+        // l'animazione non è finita: ridimensionarla a ogni fotogramma è quello
+        // che faceva scattare tutto su Windows. Il disegno cresce dentro la
+        // finestra, che nei 220 ms in più è solo trasparente.
+        let target = if self.target_open {
+            self.open_size_target()
+        } else if self.open > 0.0 {
+            self.size
+        } else {
+            self.layout.compact_window()
+        };
+        // Se il sistema non ha davvero applicato la misura chiesta (su Windows
+        // succede al primo fotogramma e dopo un cambio dalle impostazioni) la
+        // pillola verrebbe tagliata: si richiede, con calma, finché combacia.
+        let actual = ctx.input(|input| input.viewport().inner_rect).map(|r| r.size());
+        let stale = actual.is_some_and(|actual| (actual - target).length() > 2.0);
+        let asked_early = self.last_size.elapsed() < Duration::from_millis(400);
+        // La spaziatura dal bordo si cambia dalle impostazioni: la finestra si
+        // sposta subito, senza aspettare un'apertura. Quando c'è un'app a tutto
+        // schermo la si porta fuori dallo schermo (non la si nasconde: una
+        // finestra invisibile non riceve più fotogrammi e non tornerebbe).
+        let y = if self.hidden {
+            -self.size.y - 40.0
+        } else {
+            self.layout.screen_y()
+        };
+        let moved = (y - self.window_y).abs() > 0.5;
+        if (target - self.size).length() > 0.5 || (stale && !asked_early) || moved {
+            self.size = target;
+            self.last_size = Instant::now();
+            self.window_y = y;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+            // La finestra resta agganciata dove dicono `layout.anchor` e la
+            // spaziatura dal bordo.
+            if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+                let x = self.origin_x(monitor.x, target.x);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+        }
+    }
+
+    /// Con `NOKK_DOCK_DEBUG=1` scrive una volta al secondo che misura ha chiesto
+    /// alla finestra, che misura ha davvero e quanto è grande lo schermo: è il
+    /// modo più veloce per capire chi non sta rispettando cosa.
+    fn debug_sizes(&mut self, ctx: &egui::Context) {
+        if std::env::var_os("NOKK_DOCK_DEBUG").is_none()
+            || self.debug_at.elapsed() < Duration::from_millis(1000)
+        {
+            return;
+        }
+        self.debug_at = Instant::now();
+        let show = |size: Option<Vec2>| match size {
+            Some(size) => format!("{:.0}x{:.0}", size.x, size.y),
+            None => "?".to_owned(),
+        };
+        let (actual, monitor) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect.map(|rect| rect.size()),
+                viewport.monitor_size,
+            )
+        });
+        let art_note = if self.snapshot.music.art_error.is_empty() {
+            String::new()
+        } else {
+            format!(" (errore: {})", self.snapshot.music.art_error)
+        };
+        eprintln!(
+            "dock: chiesto {:.0}x{:.0}, reale {}, schermo {}, forma {}, margine {:.0}, musica {}, copertina {}{art_note}",
+            self.size.x,
+            self.size.y,
+            show(actual),
+            show(monitor),
+            if self.layout.notch { "notch" } else { "pillola" },
+            self.layout.margin,
+            self.snapshot.music.status,
+            if self.art.is_some() { "sì" } else { "no" },
+        );
+    }
+
+    fn drain(&mut self) {
+        while let Ok(snapshot) = self.inbox.try_recv() {
+            self.snapshot = snapshot;
+        }
+    }
+
+    /// Carica la copertina una volta sola: la texture resta finché cambia il brano.
+    fn sync_art(&mut self, ctx: &egui::Context) {
+        let Some(art) = self.snapshot.art.clone() else {
+            self.art = None;
+            return;
+        };
+        if self
+            .art
+            .as_ref()
+            .map(|(key, _)| key == &art.key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([art.width as usize, art.height as usize], &art.rgba);
+        let texture = ctx.load_texture("copertina", image, egui::TextureOptions::LINEAR);
+        self.art = Some((art.key.clone(), texture));
+    }
+
+    /// Riga che riassume la scheda scelta, per la pillola chiusa.
+    fn compact_line(&self) -> String {
+        match self.tab {
+            Tab::Music => {
+                let music = &self.snapshot.music;
+                if music.active {
+                    music.line()
+                } else if music.message.is_empty() {
+                    "Nessuna musica".to_owned()
+                } else {
+                    music.message.clone()
+                }
+            }
+            Tab::System => self.snapshot.system.line(),
+            Tab::Weather => {
+                let weather = &self.snapshot.weather;
+                if !weather.error.is_empty() {
+                    weather.error.clone()
+                } else {
+                    format!("{} · {}", weather.temperature_text(), weather.label)
+                }
+            }
+            Tab::Clock => format!("{}\u{2009}·\u{2009}{}", self.snapshot.time, self.snapshot.date),
+            Tab::Clipboard => self
+                .snapshot
+                .clipboard
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Appunti vuoti".to_owned()),
+            Tab::Nokk => "Chiedi a NOKK".to_owned(),
+            Tab::Settings => "Impostazioni del dock".to_owned(),
+        }
+    }
+
+    fn battery_text(&self) -> String {
+        match self.snapshot.battery {
+            Some(level) => {
+                if self.snapshot.charging {
+                    format!("{level}% ⚡")
+                } else {
+                    format!("{level}%")
+                }
+            }
+            None => "rete".to_owned(),
+        }
+    }
+
+    fn open_ask_window(&self, capture: bool) {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut command = Command::new(exe);
+            command.arg("--ask-window");
+            if capture {
+                // La finestra si apre già con lo scatto allegato.
+                command.arg("--capture");
+            }
+            let _ = command.spawn();
+        }
+    }
+
+    // ------------------------------------------------------------ disegno
+    fn draw_compact(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let palette = self.palette.clone();
+        let radius = CornerRadius::same(self.radius);
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, palette.panel);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let center_y = rect.center().y;
+        match self.art.clone() {
+            Some((_, texture)) if self.tab == Tab::Music => {
+                let cover =
+                    Rect::from_center_size(egui::pos2(rect.left() + 26.0, center_y), Vec2::splat(26.0));
+                // Rettangolo con la texture dentro: è quello che dà gli angoli
+                // arrotondati all'immagine (`painter.image` la lascerebbe quadra).
+                painter.add(
+                    egui::epaint::RectShape::filled(cover, CornerRadius::same(8), Color32::WHITE)
+                        .with_texture(
+                            texture.id(),
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        ),
+                );
+            }
+            _ => draw_icon(
+                painter,
+                egui::pos2(rect.left() + 24.0, center_y),
+                15.0,
+                self.tab.icon(),
+                palette.muted,
+                palette.panel,
+            ),
+        }
+        // Il testo centrale si accorcia da solo: batteria e ora restano leggibili.
+        let font = FontId::proportional(13.0);
+        let room = rect.right() - 74.0 - 8.0 - (rect.left() + 42.0);
+        let line = fit_text(painter, &self.compact_line(), &font, room);
+        painter.text(
+            egui::pos2(rect.left() + 42.0, center_y),
+            Align2::LEFT_CENTER,
+            line,
+            font,
+            palette.text,
+        );
+        painter.text(
+            egui::pos2(rect.right() - 74.0, center_y),
+            Align2::RIGHT_CENTER,
+            self.battery_text(),
+            FontId::proportional(11.5),
+            palette.muted,
+        );
+        painter.text(
+            egui::pos2(rect.right() - 16.0, center_y),
+            Align2::RIGHT_CENTER,
+            &self.snapshot.time,
+            FontId::proportional(13.0),
+            palette.text,
+        );
+    }
+
+    fn draw_open(&mut self, ui: &mut egui::Ui, rect: Rect, ctx: &egui::Context) {
+        let palette = self.palette.clone();
+        let radius = CornerRadius::same(self.radius);
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, palette.panel);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Intestazione: scheda corrente a sinistra, ora e batteria a destra.
+        let header = Rect::from_min_size(rect.min + Vec2::new(18.0, 12.0), Vec2::new(rect.width() - 36.0, 24.0));
+        draw_icon(
+            painter,
+            egui::pos2(header.left() + 8.0, header.center().y),
+            15.0,
+            self.tab.icon(),
+            palette.text,
+            palette.panel,
+        );
+        painter.text(
+            egui::pos2(header.left() + 26.0, header.center().y),
+            Align2::LEFT_CENTER,
+            self.tab.label(),
+            FontId::proportional(13.5),
+            palette.text,
+        );
+        painter.text(
+            egui::pos2(header.right(), header.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{}  ·  {}", self.snapshot.time, self.battery_text()),
+            FontId::proportional(11.5),
+            palette.muted,
+        );
+
+        // Rail delle schede.
+        let rail = Rect::from_min_size(
+            egui::pos2(rect.left() + 14.0, rect.top() + 46.0),
+            Vec2::new(rect.width() - 28.0, 34.0),
+        );
+        let count = self.tabs.len().max(1) as f32;
+        let gap = 6.0;
+        // L'ingranaggio delle impostazioni sta in fondo al rail, sempre uguale.
+        let gear = 34.0;
+        let chip_width = (rail.width() - gear - gap - gap * (count - 1.0)) / count;
+        for (index, tab) in self.tabs.clone().iter().enumerate() {
+            let chip = Rect::from_min_size(
+                egui::pos2(rail.left() + index as f32 * (chip_width + gap), rail.top()),
+                Vec2::new(chip_width, rail.height()),
+            );
+            let response = ui.interact(
+                chip,
+                ui.scope_id().with(("tab", tab.key())),
+                egui::Sense::click(),
+            );
+            let selected = *tab == self.tab;
+            // Il passaggio del mouse si accende in un decimo di secondo.
+            let hover = ui.ctx().animate_bool_with_time(
+                ui.scope_id().with(("tab-hover", tab.key())),
+                response.hovered() && !selected,
+                0.12,
+            );
+            let background = if selected {
+                palette.accent
+            } else {
+                prune(palette.soft, palette.hover(), hover)
+            };
+            let foreground = if selected { palette.on_accent } else { palette.muted };
+            painter.rect_filled(chip, CornerRadius::same(10), background);
+            draw_icon(
+                painter,
+                egui::pos2(chip.left() + 14.0, chip.center().y),
+                12.0,
+                tab.icon(),
+                foreground,
+                background,
+            );
+            painter.text(
+                egui::pos2(chip.left() + 26.0, chip.center().y),
+                Align2::LEFT_CENTER,
+                tab.label(),
+                FontId::proportional(11.5),
+                foreground,
+            );
+            if response.clicked() {
+                self.tab = *tab;
+            }
+        }
+
+        let gear_rect = Rect::from_min_size(
+            egui::pos2(rail.right() - gear, rail.top()),
+            Vec2::new(gear, rail.height()),
+        );
+        let gear_response = ui.interact(
+            gear_rect,
+            ui.scope_id().with(("tab", "settings")),
+            egui::Sense::click(),
+        );
+        let selected = self.tab == Tab::Settings;
+        let hover = ui.ctx().animate_bool_with_time(
+            ui.scope_id().with(("tab-hover", "settings")),
+            gear_response.hovered() && !selected,
+            0.12,
+        );
+        let background = if selected {
+            palette.accent
+        } else {
+            prune(palette.soft, palette.hover(), hover)
+        };
+        let foreground = if selected {
+            palette.on_accent
+        } else {
+            palette.muted
+        };
+        painter.rect_filled(gear_rect, CornerRadius::same(10), background);
+        draw_icon(
+            painter,
+            gear_rect.center(),
+            14.0,
+            "gear",
+            foreground,
+            background,
+        );
+        if gear_response.clicked() {
+            self.tab = Tab::Settings;
+        }
+
+        // Contenuto della scheda scelta.
+        let body = Rect::from_min_max(
+            egui::pos2(rect.left() + 18.0, rail.bottom() + 12.0),
+            egui::pos2(rect.right() - 18.0, rect.bottom() - 14.0),
+        );
+        let mut area = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        match self.tab {
+            Tab::Music => self.page_music(&mut area),
+            Tab::Weather => self.page_weather(&mut area),
+            Tab::System => self.page_system(&mut area),
+            Tab::Clock => self.page_clock(&mut area),
+            Tab::Clipboard => self.page_clipboard(&mut area),
+            Tab::Nokk => self.page_nokk(&mut area, ctx),
+            Tab::Settings => self.page_settings(&mut area, ctx),
+        }
+    }
+
+    fn page_music(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let music = self.snapshot.music.clone();
+        let cover = self.art.clone();
+        ui.horizontal(|ui| {
+            // Copertina del brano; finché non arriva, il riquadro con la nota.
+            match cover.clone() {
+                Some((_, texture)) => {
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            texture.id(),
+                            Vec2::new(72.0, 72.0),
+                        ))
+                        .corner_radius(CornerRadius::same(14)),
+                    );
+                }
+                None => {
+                    let (art, _) = ui.allocate_exact_size(Vec2::new(72.0, 72.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(art, CornerRadius::same(14), palette.soft);
+                    draw_icon(
+                        ui.painter(),
+                        art.center(),
+                        26.0,
+                        "note",
+                        if music.active { palette.text } else { palette.muted },
+                        palette.soft,
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if music.title.is_empty() {
+                        "Nessuna traccia".to_owned()
+                    } else {
+                        music.title.clone()
+                    })
+                    .size(16.0)
+                    .color(palette.text)
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(if music.artist.is_empty() {
+                        music.message.clone()
+                    } else {
+                        music.artist.clone()
+                    })
+                    .size(12.5)
+                    .color(palette.muted),
+                );
+                if !music.album.is_empty() {
+                    ui.label(RichText::new(music.album.clone()).size(11.0).color(palette.muted));
+                }
+                // Senza copertina il motivo sta qui, invece di restare nascosto
+                // in un log che su Windows non si vede.
+                if cover.is_none() && !music.art_error.is_empty() {
+                    ui.label(RichText::new(music.art_error.clone()).size(9.5).color(palette.muted));
+                }
+            });
+        });
+        // Avanzamento della traccia, quando il player lo sa dire.
+        if let Some(progress) = music.progress() {
+            ui.add_space(14.0);
+            // La barra si può cliccare e trascinare: il brano salta al punto
+            // scelto invece di restare solo un disegno.
+            let (area, response) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 10.0),
+                egui::Sense::click_and_drag(),
+            );
+            let width = area.width().max(1.0);
+            let fraction_at = |x: f32| ((x - area.left()) / width).clamp(0.0, 1.0);
+            if response.dragged() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    self.seek_preview = Some(fraction_at(pointer.x));
+                }
+            } else if response.drag_stopped() {
+                if let Some(fraction) = self.seek_preview.take() {
+                    data::music_seek(fraction as f64 * music.duration);
+                }
+            } else if response.clicked() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    data::music_seek(fraction_at(pointer.x) as f64 * music.duration);
+                }
+            }
+            // Mentre si trascina si vede il punto scelto, non quello del player.
+            let shown = self.seek_preview.unwrap_or(progress);
+            let bar = Rect::from_center_size(area.center(), Vec2::new(area.width(), 6.0));
+            let painter = ui.painter();
+            painter.rect_filled(bar, CornerRadius::same(3), palette.soft);
+            let filled = Rect::from_min_size(
+                bar.min,
+                Vec2::new((bar.width() * shown).max(2.0), bar.height()),
+            );
+            painter.rect_filled(filled, CornerRadius::same(3), palette.text);
+            let times = music.time_text();
+            if !times.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(times).size(10.5).color(palette.muted));
+            }
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if control(ui, "prev", false, &palette) {
+                data::music_command("previous");
+            }
+            if control(ui, if music.playing() { "pause" } else { "play" }, true, &palette) {
+                data::music_command("play-pause");
+            }
+            if control(ui, "next", false, &palette) {
+                data::music_command("next");
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if music.active {
+                    if music.playing() { "In riproduzione" } else { "In pausa" }
+                } else {
+                    data::controls_hint()
+                })
+                .size(11.0)
+                .color(palette.muted),
+            );
+        });
+    }
+
+    fn page_weather(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let weather = self.snapshot.weather.clone();
+        if !weather.error.is_empty() {
+            ui.label(RichText::new(&weather.error).size(13.0).color(palette.muted));
+            return;
+        }
+        ui.horizontal(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(46.0, 46.0), egui::Sense::hover());
+            draw_icon(ui.painter(), icon_rect.center(), 34.0, &weather.icon, palette.text, palette.panel);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(weather.temperature_text())
+                        .size(30.0)
+                        .color(palette.text)
+                        .strong(),
+                );
+                ui.label(RichText::new(&weather.label).size(12.5).color(palette.muted));
+            });
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(if weather.city.is_empty() {
+                "Città non impostata".to_owned()
+            } else {
+                weather.city.clone()
+            })
+            .size(12.0)
+            .color(palette.text),
+        );
+        let range = weather.range_text();
+        if !range.is_empty() {
+            ui.label(RichText::new(range).size(11.5).color(palette.muted));
+        }
+        if !weather.updated.is_empty() {
+            ui.label(
+                RichText::new(format!("aggiornato alle {}", weather.updated))
+                    .size(10.5)
+                    .color(palette.muted),
+            );
+        }
+    }
+
+    fn page_system(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let system = self.snapshot.system.clone();
+        ui.add_space(6.0);
+        metric(
+            ui,
+            "CPU",
+            &format!("{:.0}%", system.cpu),
+            (system.cpu / 100.0).clamp(0.0, 1.0),
+            &palette,
+        );
+        metric(
+            ui,
+            "Memoria",
+            &system.ram_used_text(),
+            system.ram_fraction(),
+            &palette,
+        );
+        metric(
+            ui,
+            "Disco",
+            &format!("{} liberi", system.disk_free_text()),
+            system.disk_fraction(),
+            &palette,
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Rete  {}", system.network_text()))
+                .size(11.5)
+                .color(palette.muted),
+        );
+        ui.label(
+            RichText::new(format!("Temperatura  {}", system.temperature_text()))
+                .size(11.5)
+                .color(palette.muted),
+        );
+        if !system.updated.is_empty() {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!("Letto alle {}", system.updated))
+                    .size(9.5)
+                    .color(palette.muted),
+            );
+        }
+    }
+
+    fn page_clock(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        ui.label(
+            RichText::new(&self.snapshot.time)
+                .size(40.0)
+                .color(palette.text)
+                .strong(),
+        );
+        ui.label(RichText::new(&self.snapshot.date).size(13.0).color(palette.muted));
+        ui.add_space(10.0);
+        let level = self.snapshot.battery;
+        ui.horizontal(|ui| {
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(150.0, 8.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(4), palette.soft);
+            if let Some(level) = level {
+                let width = bar.width() * (level as f32 / 100.0);
+                let filled = Rect::from_min_size(bar.min, Vec2::new(width.max(4.0), bar.height()));
+                ui.painter()
+                    .rect_filled(filled, CornerRadius::same(4), palette.accent);
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(match level {
+                    Some(level) => {
+                        if self.snapshot.charging {
+                            format!("{level}% · in carica")
+                        } else {
+                            format!("{level}%")
+                        }
+                    }
+                    None => "rete elettrica".to_owned(),
+                })
+                .size(11.5)
+                .color(palette.muted),
+            );
+        });
+    }
+
+    fn page_clipboard(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        if self.snapshot.clipboard.is_empty() {
+            ui.label(
+                RichText::new("Gli appunti sono vuoti (serve xclip o wl-paste).")
+                    .size(12.5)
+                    .color(palette.muted),
+            );
+            return;
+        }
+        for entry in self.snapshot.clipboard.iter().take(4) {
+            let text: String = entry.chars().take(110).collect();
+            egui::Frame::NONE
+                .fill(palette.soft)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).size(12.0).color(palette.text));
+                });
+        }
+    }
+
+    fn page_nokk(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = self.palette.clone();
+        ui.label(
+            RichText::new("Chiedi a NOKK")
+                .size(16.0)
+                .color(palette.text)
+                .strong(),
+        );
+        ui.label(
+            RichText::new(
+                "Domanda, screenshot allegato e risposta. Ctrl+Alt+Spazio la apre da qualunque programma.",
+            )
+            .size(11.5)
+            .color(palette.muted),
+        );
+        ui.add_space(10.0);
+        let mut open = false;
+        let mut shoot = false;
+        ui.horizontal(|ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(164.0, 34.0), egui::Sense::click());
+            let hover = ui
+                .ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
+            let background = prune(palette.accent, palette.panel, 0.10 * hover);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), background);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Apri la finestra",
+                FontId::proportional(12.5),
+                palette.on_accent,
+            );
+            open = response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+
+            let (shot_rect, shot_response) =
+                ui.allocate_exact_size(Vec2::new(160.0, 34.0), egui::Sense::click());
+            let hover = ui
+                .ctx()
+                .animate_bool_with_time(shot_response.id.with("hover"), shot_response.hovered(), 0.12);
+            // Un filo più chiaro del pannello, così si vede che è un pulsante.
+            let background = prune(palette.soft, palette.text, 0.07 + 0.09 * hover);
+            ui.painter()
+                .rect_filled(shot_rect, CornerRadius::same(10), background);
+            ui.painter().text(
+                shot_rect.center(),
+                Align2::CENTER_CENTER,
+                "Cattura schermo",
+                FontId::proportional(12.5),
+                palette.text,
+            );
+            shoot = shot_response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+        });
+        if open || shoot {
+            self.open_ask_window(shoot);
+            self.set_target(false);
+            if shoot {
+                // Lo scatto non deve contenere la barra: si nasconde per un
+                // attimo e torna da sola, così non resta invisibile se la
+                // cattura fallisce.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                let back = ctx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1600));
+                    back.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    back.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    back.request_repaint();
+                });
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(if self.api_ready {
+                "API configurata in dock.json"
+            } else {
+                "Manca nokk.api_key in dock.json"
+            })
+            .size(10.5)
+            .color(palette.muted),
+        );
+        ui.label(
+            RichText::new(format!("config: {}", self.config_path.display()))
+                .size(10.0)
+                .color(palette.muted),
+        );
+    }
+
+    // ------------------------------------------------------- impostazioni
+
+    /// Preset scelto in `theme.preset`.
+    fn preset(&self) -> String {
+        self.root
+            .get("theme")
+            .and_then(|theme| theme.get("preset"))
+            .and_then(Value::as_str)
+            .unwrap_or("nokk")
+            .to_owned()
+    }
+
+    /// Colore forzato in `theme.accent`, se c'è.
+    fn accent_setting(&self) -> Option<String> {
+        self.root
+            .get("theme")
+            .and_then(|theme| theme.get("accent"))
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_lowercase())
+    }
+
+    /// Rilegge i colori e il raggio dopo una modifica del tema.
+    fn apply_palette(&mut self, ctx: &egui::Context) {
+        self.palette = Palette::from_config(&self.root);
+        self.radius = self
+            .root
+            .get("theme")
+            .and_then(|theme| theme.get("radius"))
+            .and_then(Value::as_u64)
+            .map(|value| value.clamp(8, 34) as u8)
+            .unwrap_or(PANEL_RADIUS);
+        let text = self.palette.text;
+        ctx.all_styles_mut(|style| style.visuals.override_text_color = Some(text));
+    }
+
+    /// Scrive `dock.json` com'è adesso nel pannello.
+    fn save(&mut self) {
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut text) = serde_json::to_string_pretty(&self.root) {
+            text.push('\n');
+            if std::fs::write(&self.config_path, text).is_ok() {
+                self.saved = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Cambia una chiave di `theme`; `None` la toglie (torna al preset).
+    fn set_theme(&mut self, ctx: &egui::Context, key: &str, value: Option<String>) {
+        let theme = section(&mut self.root, "theme");
+        match value {
+            Some(value) => theme[key] = Value::String(value),
+            None => {
+                if let Value::Object(map) = theme {
+                    map.remove(key);
+                }
+            }
+        }
+        self.apply_palette(ctx);
+        self.save();
+    }
+
+    /// Accende o spegne una scheda, riscrivendo `widgets`.
+    fn set_widget(&mut self, tab: Tab, on: bool) {
+        let mut keys: Vec<String> = tabs_from(&self.root)
+            .iter()
+            .map(|tab| tab.key().to_owned())
+            .collect();
+        if on {
+            if !keys.iter().any(|key| key == tab.key()) {
+                keys.push(tab.key().to_owned());
+            }
+        } else if keys.len() > 1 {
+            keys.retain(|key| key != tab.key());
+        }
+        self.root["widgets"] = serde_json::json!(keys);
+        self.tabs = tabs_from(&self.root);
+        // Se si spegne la scheda che si sta guardando si passa alla prima;
+        // dalle impostazioni invece si resta lì.
+        if self.tab != Tab::Settings && !self.tabs.contains(&self.tab) {
+            self.tab = self.tabs[0];
+        }
+        self.save();
+    }
+
+    /// Cursore di una misura: scrive nel file e applica subito.
+    fn size_slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        section_key: &str,
+        key: &str,
+        value: f32,
+        range: std::ops::RangeInclusive<f32>,
+    ) {
+        let mut current = value;
+        let slider = ui.add(
+            egui::Slider::new(&mut current, range)
+                .text(label)
+                .show_value(true)
+                .fixed_decimals(0),
+        );
+        if slider.changed() {
+            section(&mut self.root, section_key)[key] = serde_json::json!(current.round() as u64);
+            if section_key == "theme" {
+                self.apply_palette(ui.ctx());
+            } else {
+                self.layout = Layout::from_config(&self.root);
+            }
+        }
+        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+            self.save();
+        }
+    }
+
+    /// Rilegge `dock.json` da disco e si rimette in ordine: tema, misure,
+    /// aggancio e schede, senza chiudere e riaprire il dock.
+    fn reload(&mut self, ctx: &egui::Context) {
+        let mut root: Value = std::fs::read_to_string(&self.config_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        if !root.is_object() {
+            root = serde_json::json!({});
+        }
+        self.root = root;
+        self.apply_palette(ctx);
+        self.layout = Layout::from_config(&self.root);
+        self.tabs = tabs_from(&self.root);
+        self.tab = self.tabs[0];
+        self.city = WeatherSettings::from_value(&self.root).city.clone();
+        let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
+        self.set_target(false);
+        self.settings_open = 0.0;
+        self.notice = Some("dock.json ricaricato".to_owned());
+    }
+
+    /// Guarda se il ramo remoto è più avanti del binario: la rete sta su un
+    /// thread, l'esito arriva al fotogramma dopo.
+    fn check_update(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update = Some("Controllo…".to_owned());
+        std::thread::spawn(move || {
+            let message = match crate::api::http_json(UPDATE_URL, Duration::from_secs(10)) {
+                Ok(payload) => {
+                    let remote = payload
+                        .get(0)
+                        .and_then(|commit| commit.get("sha"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if remote.is_empty() {
+                        "Risposta senza commit".to_owned()
+                    } else if remote.starts_with(COMMIT) {
+                        "Già aggiornato".to_owned()
+                    } else {
+                        format!("Nuova versione: {}", &remote[..remote.len().min(7)])
+                    }
+                }
+                Err(error) => format!("Controllo non riuscito: {error}"),
+            };
+            let _ = tx.send(message);
+        });
+    }
+
+    /// Città del meteo: si riscrive in config e il thread riparte da lì.
+    fn apply_city(&mut self) {
+        let city = self.city.trim().to_owned();
+        self.city = city.clone();
+        let weather = section(&mut self.root, "weather");
+        weather["city"] = Value::String(city);
+        // Latitudine e longitudine vecchie non valgono più: si rigenerano.
+        weather["latitude"] = Value::Null;
+        weather["longitude"] = Value::Null;
+        self.save();
+        let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
+    }
+
+    fn page_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = self.palette.clone();
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        // Lo stato dell'avvio automatico si legge una volta sola: è un processo
+        // PowerShell, non una lettura da ripetere a ogni fotogramma.
+        if !self.autostart_checked {
+            self.autostart_checked = true;
+            self.autostart = crate::native::autostart_enabled();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("impostazioni")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Tema").size(10.5).color(palette.muted));
+                let preset = self.preset();
+                ui.horizontal(|ui| {
+                    for (key, label) in THEMES {
+                        if chip(ui, label, preset == key, &palette) {
+                            self.set_theme(ctx, "preset", Some(key.to_owned()));
+                            // L'accento scelto a mano non vale più.
+                            if self.accent_setting().is_some() {
+                                self.set_theme(ctx, "accent", None);
+                            }
+                        }
+                    }
+                });
+
+                ui.label(RichText::new("Accento").size(10.5).color(palette.muted));
+                let accent = self.accent_setting();
+                ui.horizontal(|ui| {
+                    for (value, color, name) in ACCENTS {
+                        let active = match value {
+                            None => accent.is_none(),
+                            Some(hex) => accent.as_deref() == Some(hex),
+                        };
+                                        if swatch(ui, color, active, &palette)
+                            .on_hover_text(name)
+                            .clicked()
+                        {
+                            self.set_theme(ctx, "accent", value.map(str::to_owned));
+                        }
+                    }
+                });
+
+                // Forma e posizione stanno in alto: sono le prime cose da
+                // scegliere, e più in basso finirebbero fuori dal pannello.
+                ui.label(RichText::new("Forma").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for (notch, name) in [(false, "Pillola"), (true, "Notch")] {
+                        let active = self.layout.notch == notch;
+                        if chip(ui, name, active, &palette) {
+                            section(&mut self.root, "layout")["notch"] = serde_json::json!(notch);
+                            self.layout = Layout::from_config(&self.root);
+                            self.save();
+                        }
+                    }
+                });
+                // Il notch nasce attaccato al bordo: la distanza vale solo per
+                // la pillola, quindi si mostra solo lì.
+                if !self.layout.notch {
+                    self.size_slider(
+                        ui,
+                        "spaziatura dallo schermo",
+                        "layout",
+                        "top_gap",
+                        self.layout.top_gap,
+                        0.0..=64.0,
+                    );
+                }
+
+                ui.label(RichText::new("Posizione").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for anchor in [Anchor::Left, Anchor::Center, Anchor::Right] {
+                        let active = self.layout.anchor == anchor;
+                        if chip(ui, anchor.label(), active, &palette) {
+                            section(&mut self.root, "layout")["anchor"] =
+                                Value::String(anchor.key().to_owned());
+                            self.layout = Layout::from_config(&self.root);
+                            self.save();
+                        }
+                    }
+                });
+
+                ui.label(RichText::new("Dimensioni").size(10.5).color(palette.muted));
+                self.size_slider(ui, "angoli", "theme", "radius", self.radius as f32, 8.0..=34.0);
+                let compact = self.layout.compact;
+                self.size_slider(
+                    ui,
+                    "larghezza pillola",
+                    "layout",
+                    "compact_width",
+                    compact.x,
+                    280.0..=620.0,
+                );
+                self.size_slider(
+                    ui,
+                    "altezza pillola",
+                    "layout",
+                    "compact_height",
+                    compact.y,
+                    34.0..=72.0,
+                );
+                let expanded = self.layout.expanded;
+                self.size_slider(
+                    ui,
+                    "larghezza pannello",
+                    "layout",
+                    "panel_width",
+                    expanded.x,
+                    420.0..=960.0,
+                );
+                self.size_slider(
+                    ui,
+                    "altezza pannello",
+                    "layout",
+                    "panel_height",
+                    expanded.y,
+                    240.0..=640.0,
+                );
+                self.size_slider(
+                    ui,
+                    "margine",
+                    "layout",
+                    "margin",
+                    self.layout.margin,
+                    0.0..=24.0,
+                );
+
+                ui.label(RichText::new("Schede").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for tab in Tab::WIDGETS {
+                        let on = self.tabs.contains(&tab);
+                        if chip(ui, tab.label(), on, &palette) {
+                            self.set_widget(tab, !on);
+                        }
+                    }
+                });
+
+                ui.label(RichText::new("Comportamento").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for (auto, name) in [(false, "Sempre visibile"), (true, "Si nasconde")] {
+                        let active = self.layout.auto_hide == auto;
+                        if chip(ui, name, active, &palette) {
+                            section(&mut self.root, "layout")["auto_hide"] =
+                                serde_json::json!(auto);
+                            self.layout = Layout::from_config(&self.root);
+                            self.save();
+                        }
+                    }
+                });
+                if cfg!(windows) {
+                    let on = self.autostart == Some(true);
+                    let label = if on {
+                        "Avvio con Windows: sì"
+                    } else {
+                        "Avvio con Windows: no"
+                    };
+                    if chip(ui, label, on, &palette) {
+                        match crate::native::set_autostart(!on) {
+                            Ok(()) => {
+                                self.autostart = crate::native::autostart_enabled();
+                                self.notice = Some(
+                                    if on {
+                                        "Avvio automatico tolto"
+                                    } else {
+                                        "Avvio automatico attivato"
+                                    }
+                                    .to_owned(),
+                                );
+                            }
+                            Err(error) => {
+                                self.notice = Some(format!("Avvio automatico: {error}"))
+                            }
+                        }
+                    }
+                }
+
+                ui.label(RichText::new("Città del meteo").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    let field = ui.add_sized(
+                        [150.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.city).hint_text("Roma"),
+                    );
+                    let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if chip(ui, "Applica", false, &palette) || enter {
+                        self.apply_city();
+                    }
+                });
+
+                ui.label(RichText::new("Versione").size(10.5).color(palette.muted));
+                ui.label(
+                    RichText::new(format!("{VERSION} · {COMMIT}"))
+                        .size(10.0)
+                        .color(palette.muted),
+                );
+                ui.horizontal(|ui| {
+                    if chip(ui, "Controlla aggiornamenti", false, &palette) {
+                        self.check_update();
+                    }
+                    if chip(ui, "Ricarica dock.json", false, &palette) {
+                        self.reload(ctx);
+                    }
+                    if chip(ui, "Esci", false, &palette) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                if let Some(message) = &self.update {
+                    ui.label(RichText::new(message.clone()).size(9.5).color(palette.muted));
+                }
+                if let Some(message) = &self.notice {
+                    ui.label(RichText::new(message.clone()).size(9.5).color(palette.muted));
+                }
+
+                let status = match self.saved {
+                    Some(at) if at.elapsed() < Duration::from_secs(2) => {
+                        "Salvato in dock.json".to_owned()
+                    }
+                    _ => format!("config: {}", self.config_path.display()),
+                };
+                ui.add_space(2.0);
+                ui.label(RichText::new(status).size(9.5).color(palette.muted));
+            });
+    }
+
+    /// Sfondo animato e, sopra, la pillola e il pannello che si scambiano:
+    /// la pillola si spegne mentre il pannello prende il suo posto.
+    fn draw(&mut self, ui: &mut egui::Ui, panel: Rect) {
+        let palette = self.palette.clone();
+        let radius = self.shape_radius();
+        let painter = ui.painter();
+        paint_shadow(painter, panel, radius);
+        painter.rect_filled(panel, radius, palette.panel);
+        painter.rect_stroke(
+            panel,
+            radius,
+            Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let pill = 1.0 - smooth((self.open / 0.45).min(1.0));
+        let sheet = smooth(((self.open - 0.35) / 0.65).clamp(0.0, 1.0));
+        let center = panel.center().x;
+        let top = panel.top();
+        // Il contenuto si dispone dentro quello che si vede davvero (il pannello
+        // ritagliato sulla finestra), non nella misura teorica: così non esce mai.
+        if pill > 0.01 {
+            let width = self.layout.compact.x.min(panel.width());
+            let rect = Rect::from_min_size(
+                egui::pos2(center - width * 0.5, top),
+                Vec2::new(width, panel.height()),
+            );
+            let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            layer.set_clip_rect(panel);
+            layer.set_opacity(pill);
+            self.draw_compact(&mut layer, rect);
+        }
+        if sheet > 0.01 {
+            let width = panel.width();
+            let rect = Rect::from_min_size(
+                egui::pos2(center - width * 0.5, top),
+                Vec2::new(width, panel.height()),
+            );
+            let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            layer.set_clip_rect(panel);
+            layer.set_opacity(sheet);
+            self.draw_open(&mut layer, rect, ui.ctx());
+        }
+    }
+}
+
+/// Rettangolo del disegno dentro la finestra: il margine resta attorno, il
+/// disegno conserva la misura scelta e non esce mai dalla finestra.
+fn place_panel(frame: Vec2, layout: &Layout, viewport: Rect) -> Rect {
+    let air = layout.air();
+    // La finestra è disegno + margine: si toglie il margine e resta
+    // esattamente la misura scelta nelle impostazioni.
+    let wanted = Vec2::new((frame.x - air.x).max(40.0), (frame.y - air.y).max(20.0));
+    // Mai più grande di quello che la finestra offre davvero: se il sistema non
+    // le ha ancora dato la misura chiesta, meglio un disegno un filo più piccolo
+    // che una barra tagliata dal bordo della finestra.
+    let room = Vec2::new(
+        (viewport.width() - air.x).max(40.0),
+        (viewport.height() - air.y).max(20.0),
+    );
+    let size = wanted.min(room);
+    let top = viewport.top() + (if layout.notch { 0.0 } else { layout.margin });
+    let x = match layout.anchor {
+        Anchor::Left => viewport.left() + layout.margin,
+        Anchor::Right => viewport.right() - layout.margin - size.x,
+        Anchor::Center => viewport.center().x - size.x * 0.5,
+    };
+    Rect::from_min_size(egui::pos2(x, top), size)
+}
+
+// ---------------------------------------------------------------- egui app
+
+impl eframe::App for Dock {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain();
+        self.debug_sizes(&ctx);
+        self.sync_art(&ctx);
+        // Al primo fotogramma si dà alla finestra la misura e il posto giusti.
+        // Finché il sistema non dice su che schermo siamo si riprova, altrimenti
+        // resterebbe dove l'ha messa Windows, staccata dal bordo.
+        if !self.placed {
+            if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+                self.placed = true;
+                let size = self.layout.compact_window();
+                let y = self.layout.screen_y();
+                self.size = size;
+                self.window_y = y;
+                self.last_size = Instant::now();
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                let x = self.origin_x(monitor.x, size.x);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+        }
+        // La cornice che il sistema disegna attorno alla finestra non c'entra
+        // con la pillola: si spegne (e si tiene spenta) a ogni fotogramma.
+        crate::native::quiet_frame(frame);
+        // L'orologio deve avanzare anche senza eventi; mentre suona la musica
+        // nella scheda aperta si disegna spesso, così la barra dei tempi scorre.
+        let live = self.target_open && self.tab == Tab::Music && self.snapshot.music.playing();
+        ctx.request_repaint_after(if live {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(1000)
+        });
+
+        // Esito del controllo aggiornamenti, appena il thread risponde.
+        let mut update = None;
+        if let Some(rx) = &self.update_rx {
+            if let Ok(message) = rx.try_recv() {
+                update = Some(message);
+            }
+        }
+        if let Some(message) = update {
+            self.update = Some(message);
+            self.update_rx = None;
+        }
+
+        // A schermo intero la barra si ritira, e torna appena si esce. Il
+        // pannello aperto resta: l'utente lo sta usando.
+        let hidden = self.layout.auto_hide
+            && !self.target_open
+            && crate::native::fullscreen_active();
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            ctx.request_repaint();
+        }
+
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if self.target_open {
+                self.set_target(false);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        // Apertura al passaggio del mouse, chiusura con un attimo di grazia.
+        // Mentre si richiude si guarda solo la pillola: così il puntatore che
+        // resta dov'era il pannello non lo riapre a metà animazione.
+        let panel = self.panel_rect(ui.max_rect());
+        let watch = if self.target_open {
+            panel
+        } else {
+            let compact = self.layout.compact;
+            Rect::from_center_size(
+                egui::pos2(panel.center().x, panel.top() + compact.y * 0.5),
+                compact,
+            )
+        };
+        if ui.rect_contains_pointer(watch) {
+            self.left_at = None;
+            self.set_target(true);
+        } else if self.target_open {
+            match self.left_at {
+                Some(at) if at.elapsed() >= COLLAPSE_AFTER => self.set_target(false),
+                // Ci si risveglia appena scade l'attesa: senza eventi il
+                // pannello resterebbe aperto fino al ridisegno successivo.
+                Some(at) => ctx.request_repaint_after(COLLAPSE_AFTER.saturating_sub(at.elapsed())),
+                None => {
+                    self.left_at = Some(Instant::now());
+                    ctx.request_repaint_after(COLLAPSE_AFTER);
+                }
+            }
+        }
+        self.animate(&ctx);
+        let panel = self.panel_rect(ui.max_rect());
+
+        // La barra non si trascina: sta dove dicono `layout.anchor` e i margini.
+        // Nessun `interact` sul pannello, così un clic resta ai widget e un
+        // trascinamento non sposta la finestra fuori posto.
+        self.draw(ui, panel);
+    }
+}
+
+pub fn run(opaque: bool) -> eframe::Result {
+    // Scorciatoia globale: Ctrl+Alt+Spazio apre la finestra delle domande.
+    crate::native::spawn_quick_ask();
+    let config_path = std::env::var("NOKK_DOCK_CONFIG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::api::config_path);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(DEFAULT_COMPACT)
+            .with_decorations(false)
+            .with_transparent(!opaque)
+            .with_resizable(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "NOKK",
+        options,
+        Box::new(move |cc| Ok(Box::new(Dock::new(cc, config_path)))),
+    )
+}
+
+// ---------------------------------------------------------------- controlli
+
+/// Pulsante rotondo dei controlli musicali; `true` se è stato premuto.
+fn control(ui: &mut egui::Ui, icon: &str, primary: bool, palette: &Palette) -> bool {
+    let size = if primary { 40.0 } else { 34.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
+    let background = if primary {
+        prune(palette.accent, palette.panel, 0.12 * hover)
+    } else {
+        prune(palette.soft, palette.hover(), hover)
+    };
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.5, background);
+    draw_icon(
+        ui.painter(),
+        rect.center(),
+        size * 0.45,
+        icon,
+        if primary { palette.on_accent } else { palette.text },
+        background,
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// Chip tonda di una scelta: `true` se è stata premuta.
+/// Ombra morbida sotto il disegno: rettangoli arrotondati sempre più larghi e
+/// sempre più trasparenti. Il margine trasparente della finestra le lascia
+/// spazio, così non la taglia il bordo.
+fn paint_shadow(painter: &egui::Painter, rect: Rect, radius: CornerRadius) {
+    for step in (1..=4).rev() {
+        let grow = step as f32 * 2.0;
+        let alpha = (6 + step * 2) as u8;
+        painter.rect_filled(
+            rect.translate(Vec2::new(0.0, grow * 0.4)).expand(grow),
+            CornerRadius {
+                nw: radius.nw.saturating_add(step as u8),
+                ne: radius.ne.saturating_add(step as u8),
+                sw: radius.sw.saturating_add(step as u8),
+                se: radius.se.saturating_add(step as u8),
+            },
+            Color32::from_black_alpha(alpha),
+        );
+    }
+}
+
+/// Riga di una statistica: etichetta, valore e barra che dice quanto è piena.
+fn metric(ui: &mut egui::Ui, label: &str, value: &str, fraction: f32, palette: &Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(palette.muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).size(11.5).color(palette.text));
+        });
+    });
+    let (bar, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 5.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(bar, CornerRadius::same(3), palette.soft);
+    painter.rect_filled(
+        Rect::from_min_size(
+            bar.min,
+            Vec2::new((bar.width() * fraction.clamp(0.0, 1.0)).max(2.0), bar.height()),
+        ),
+        CornerRadius::same(3),
+        palette.text,
+    );
+    ui.add_space(6.0);
+}
+
+fn chip(ui: &mut egui::Ui, label: &str, active: bool, palette: &Palette) -> bool {
+    let font = FontId::proportional(11.5);
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), palette.text)
+        .size()
+        .x
+        + 20.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), egui::Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        response.hovered() && !active,
+        0.12,
+    );
+    let background = if active {
+        palette.accent
+    } else {
+        prune(palette.soft, palette.hover(), hover)
+    };
+    let foreground = if active {
+        palette.on_accent
+    } else {
+        palette.muted
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), background);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, foreground);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// Pallino di colore per l'accento.
+fn swatch(ui: &mut egui::Ui, color: Color32, active: bool, palette: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+    let painter = ui.painter();
+    if active {
+        painter.circle_stroke(rect.center(), 10.5, Stroke::new(1.6, palette.text));
+    }
+    painter.circle_filled(rect.center(), 7.5, color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Accorcia un testo con «…» finché non entra nella larghezza data.
+fn fit_text(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> String {
+    let measure = |value: &str| {
+        painter
+            .layout_no_wrap(value.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut kept: Vec<char> = text.chars().collect();
+    while !kept.is_empty() {
+        kept.pop();
+        let candidate = format!("{}\u{2026}", kept.iter().collect::<String>());
+        if measure(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
+// ---------------------------------------------------------------- icone
+
+/// Icone disegnate a mano: nessun file, si adattano al colore del tema.
+fn draw_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    name: &str,
+    color: Color32,
+    bg: Color32,
+) {
+    let stroke = Stroke::new((size * 0.12).max(1.2), color);
+    let r = size * 0.5;
+    match name {
+        "note" => {
+            painter.circle_filled(center + Vec2::new(-r * 0.45, r * 0.55), r * 0.34, color);
+            painter.circle_filled(center + Vec2::new(r * 0.55, r * 0.35), r * 0.34, color);
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.12, -r * 0.6), center + Vec2::new(-r * 0.12, r * 0.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(r * 0.88, -r * 0.8), center + Vec2::new(r * 0.88, r * 0.3)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.12, -r * 0.6), center + Vec2::new(r * 0.88, -r * 0.8)],
+                Stroke::new((size * 0.2).max(1.6), color),
+            );
+        }
+        "sun" => {
+            painter.circle_stroke(center, r * 0.36, stroke);
+            let ray = Stroke::new(stroke.width * 0.8, color);
+            for step in 0..8 {
+                let angle = std::f32::consts::TAU * step as f32 / 8.0;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment([center + dir * r * 0.58, center + dir * r * 0.92], ray);
+            }
+        }
+        "moon" => {
+            // Falce: un cerchio pieno e un secondo cerchio nel colore di fondo.
+            painter.circle_filled(center, r * 0.8, color);
+            painter.circle_filled(center + Vec2::new(r * 0.45, -r * 0.28), r * 0.72, bg);
+        }
+        "cloud" => {
+            painter.circle_filled(center + Vec2::new(-r * 0.3, 0.0), r * 0.42, color);
+            painter.circle_filled(center + Vec2::new(r * 0.1, -r * 0.15), r * 0.5, color);
+            painter.circle_filled(center + Vec2::new(r * 0.42, r * 0.05), r * 0.36, color);
+            painter.rect_filled(
+                Rect::from_center_size(center + Vec2::new(0.0, r * 0.28), Vec2::new(r * 1.5, r * 0.4)),
+                CornerRadius::same(3),
+                color,
+            );
+        }
+        "rain" | "snow" => {
+            draw_icon(painter, center + Vec2::new(0.0, -r * 0.2), size * 0.9, "cloud", color, bg);
+            for offset in [-0.45_f32, 0.0, 0.45] {
+                painter.line_segment(
+                    [
+                        center + Vec2::new(r * offset, r * 0.45),
+                        center + Vec2::new(r * offset - r * 0.12, r * 0.85),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        "storm" => {
+            draw_icon(painter, center + Vec2::new(0.0, -r * 0.25), size * 0.85, "cloud", color, bg);
+            painter.line_segment(
+                [center + Vec2::new(r * 0.15, r * 0.1), center + Vec2::new(-r * 0.15, r * 0.6)],
+                Stroke::new((size * 0.16).max(1.6), color),
+            );
+        }
+        "fog" => {
+            for offset in [-0.4_f32, 0.0, 0.4] {
+                painter.line_segment(
+                    [
+                        center + Vec2::new(-r * 0.8, r * offset),
+                        center + Vec2::new(r * 0.8, r * offset),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        "cpu" => {
+            let body = Rect::from_center_size(center, Vec2::splat(r * 1.3));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(
+                Rect::from_center_size(center, Vec2::splat(r * 0.42)),
+                CornerRadius::same(1),
+                color,
+            );
+            let pin = Stroke::new((stroke.width * 0.7).max(1.0), color);
+            for offset in [-0.55_f32, 0.0, 0.55] {
+                painter.line_segment(
+                    [
+                        center + Vec2::new(r * offset, -r * 0.65),
+                        center + Vec2::new(r * offset, -r),
+                    ],
+                    pin,
+                );
+                painter.line_segment(
+                    [
+                        center + Vec2::new(r * offset, r * 0.65),
+                        center + Vec2::new(r * offset, r),
+                    ],
+                    pin,
+                );
+                painter.line_segment(
+                    [
+                        center + Vec2::new(-r * 0.65, r * offset),
+                        center + Vec2::new(-r, r * offset),
+                    ],
+                    pin,
+                );
+                painter.line_segment(
+                    [
+                        center + Vec2::new(r * 0.65, r * offset),
+                        center + Vec2::new(r, r * offset),
+                    ],
+                    pin,
+                );
+            }
+        }
+        "clock" => {
+            painter.circle_stroke(center, r * 0.85, stroke);
+            painter.line_segment([center, center + Vec2::new(0.0, -r * 0.5)], stroke);
+            painter.line_segment([center, center + Vec2::new(r * 0.38, 0.0)], stroke);
+        }
+        "gear" => {
+            painter.circle_stroke(center, r * 0.42, stroke);
+            for step in 0..8 {
+                let angle = std::f32::consts::TAU * step as f32 / 8.0;
+                let direction = Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [center + direction * r * 0.62, center + direction * r * 0.95],
+                    stroke,
+                );
+            }
+        }
+        "clipboard" => {
+            let body = Rect::from_center_size(center, Vec2::new(r * 1.35, r * 1.7));
+            painter.rect_stroke(body, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(
+                Rect::from_center_size(center + Vec2::new(0.0, -r * 0.85), Vec2::new(r * 0.8, r * 0.35)),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+        "spark" => {
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r), center + Vec2::new(0.0, r)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r, 0.0), center + Vec2::new(r, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.55, -r * 0.55), center + Vec2::new(r * 0.55, r * 0.55)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.55, r * 0.55), center + Vec2::new(r * 0.55, -r * 0.55)],
+                stroke,
+            );
+        }
+        "play" => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-r * 0.45, -r * 0.7),
+                    center + Vec2::new(r * 0.7, 0.0),
+                    center + Vec2::new(-r * 0.45, r * 0.7),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        "pause" => {
+            for offset in [-r * 0.35, r * 0.35] {
+                painter.rect_filled(
+                    Rect::from_center_size(center + Vec2::new(offset, 0.0), Vec2::new(r * 0.32, r * 1.4)),
+                    CornerRadius::same(2),
+                    color,
+                );
+            }
+        }
+        "prev" | "next" => {
+            let direction = if name == "next" { 1.0 } else { -1.0 };
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-r * 0.5 * direction, -r * 0.6),
+                    center + Vec2::new(r * 0.35 * direction, 0.0),
+                    center + Vec2::new(-r * 0.5 * direction, r * 0.6),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_center_size(
+                    center + Vec2::new(r * 0.55 * direction, 0.0),
+                    Vec2::new(r * 0.22, r * 1.2),
+                ),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        _ => {
+            painter.circle_filled(center, r * 0.5, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_default_accent_is_white_with_dark_text() {
+        let palette = Palette::from_config(&json!({}));
+        assert!(luminance(palette.accent) > 0.9);
+        assert!(luminance(palette.on_accent) < 0.3);
+    }
+
+    #[test]
+    fn a_dark_accent_is_lifted_and_keeps_readable_text() {
+        let palette = Palette::from_config(&json!({ "theme": { "accent": "#0a0a0a" } }));
+        assert!((luminance(palette.accent) - luminance(palette.panel)).abs() > 0.2);
+        assert!((luminance(palette.accent) - luminance(palette.on_accent)).abs() > 0.3);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn layout_defaults_match_the_dock() {
+        let layout = Layout::from_config(&json!({}));
+        assert_eq!(layout.compact, DEFAULT_COMPACT);
+        assert_eq!(layout.expanded, DEFAULT_EXPANDED);
+        assert_eq!(layout.anchor, Anchor::Center);
+    }
+
+    #[test]
+    fn layout_reads_sizes_and_anchor_and_clamps_them() {
+        let layout = Layout::from_config(&json!({
+            "layout": {
+                "compact_width": 100.0,
+                "compact_height": 60.0,
+                "panel_width": 700.0,
+                "panel_height": 400.0,
+                "anchor": "right"
+            }
+        }));
+        assert_eq!(layout.compact.x, 280.0);
+        assert_eq!(layout.compact.y, 60.0);
+        assert_eq!(layout.expanded, Vec2::new(700.0, 400.0));
+        assert_eq!(layout.anchor, Anchor::Right);
+        assert_eq!(layout.margin, DEFAULT_MARGIN);
+    }
+
+    #[test]
+    fn the_notch_shape_is_opt_in() {
+        let pill = Layout::from_config(&json!({}));
+        assert!(!pill.notch);
+        let notch = Layout::from_config(&json!({ "layout": { "notch": true } }));
+        assert!(notch.notch);
+    }
+
+    #[test]
+    fn the_margin_can_go_from_nothing_to_almost_nothing() {
+        let tight = Layout::from_config(&json!({ "layout": { "margin": 0.0 } }));
+        assert_eq!(tight.margin, 0.0);
+        let huge = Layout::from_config(&json!({ "layout": { "margin": 90.0 } }));
+        assert_eq!(huge.margin, 24.0);
+    }
+
+    #[test]
+    fn the_margin_adds_air_instead_of_shrinking_the_bar() {
+        let none = Layout::from_config(&json!({ "layout": { "margin": 0.0 } }));
+        let wide = Layout::from_config(&json!({ "layout": { "margin": 18.0 } }));
+        // Il disegno resta lo stesso: cambia solo la finestra attorno.
+        assert_eq!(none.compact, wide.compact);
+        assert_eq!(none.compact_window(), none.compact);
+        assert_eq!(wide.compact_window(), wide.compact + Vec2::new(36.0, 36.0));
+        let notch = Layout::from_config(&json!({ "layout": { "margin": 10.0, "notch": true } }));
+        assert_eq!(notch.air(), Vec2::new(20.0, 10.0));
+        assert_eq!(notch.compact_window(), notch.compact + Vec2::new(20.0, 10.0));
+    }
+
+    #[test]
+    fn the_bar_can_retreat_on_fullscreen() {
+        assert!(!Layout::from_config(&json!({})).auto_hide);
+        assert!(Layout::from_config(&json!({ "layout": { "auto_hide": true } })).auto_hide);
+    }
+
+    #[test]
+    fn the_pill_can_keep_its_distance_from_the_screen_edge() {
+        let spaced = Layout::from_config(&json!({ "layout": { "top_gap": 18.0 } }));
+        assert_eq!(spaced.top_gap, 18.0);
+        assert_eq!(spaced.screen_y(), 18.0);
+        // Senza spaziatura la pillola tocca il bordo come prima.
+        assert_eq!(Layout::from_config(&json!({})).screen_y(), 0.0);
+        // Il notch nasce dal bordo: la spaziatura non lo stacca.
+        let notch = Layout::from_config(&json!({ "layout": { "top_gap": 18.0, "notch": true } }));
+        assert_eq!(notch.screen_y(), 0.0);
+        // Fuori misura: si ferma al massimo previsto.
+        let huge = Layout::from_config(&json!({ "layout": { "top_gap": 900.0 } }));
+        assert_eq!(huge.top_gap, 64.0);
+    }
+
+    #[test]
+    fn the_drawing_keeps_its_size_inside_the_window() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1600.0, 900.0));
+        let config = |extra: Value| -> Layout {
+            let mut root = json!({
+                "layout": { "compact_width": 460, "compact_height": 50, "margin": 6 }
+            });
+            if let Value::Object(patch) = extra {
+                for (key, value) in patch {
+                    root["layout"][key] = value;
+                }
+            }
+            Layout::from_config(&root)
+        };
+        let center = config(Value::Null);
+        assert_eq!(center.compact_window(), Vec2::new(472.0, 62.0));
+        let panel = place_panel(center.compact_window(), &center, screen);
+        assert_eq!(panel.size(), Vec2::new(460.0, 50.0));
+        assert_eq!(panel.min, egui::pos2(570.0, 6.0));
+
+        let left = config(json!({ "anchor": "left" }));
+        assert_eq!(
+            place_panel(left.compact_window(), &left, screen).min,
+            egui::pos2(6.0, 6.0)
+        );
+        let right = config(json!({ "anchor": "right" }));
+        assert_eq!(
+            place_panel(right.compact_window(), &right, screen).max.x,
+            1594.0
+        );
+        // Forma notch: il disegno tocca il bordo superiore e il margine resta
+        // solo ai lati e sotto.
+        let notch = config(json!({ "notch": true }));
+        let panel = place_panel(notch.compact_window(), &notch, screen);
+        assert_eq!(panel.min.y, 0.0);
+        assert_eq!(panel.size(), Vec2::new(460.0, 50.0));
+    }
+
+    #[test]
+    fn the_panel_never_gets_smaller_than_the_pill() {
+        let layout = Layout::from_config(&json!({
+            "layout": {
+                "compact_width": 600.0,
+                "compact_height": 50.0,
+                "panel_width": 420.0,
+                "panel_height": 240.0
+            }
+        }));
+        assert!(layout.expanded.x >= layout.compact.x);
+        assert!(layout.expanded.y >= layout.compact.y + 90.0);
+    }
+}
