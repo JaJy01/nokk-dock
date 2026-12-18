@@ -6,9 +6,9 @@
 //!
 //! La configurazione è `dock.json` (XDG su Linux, APPDATA su Windows).
 
-// Su Windows niente finestra di console: il programma è solo interfaccia.
-// I test restano su console così si vede l'esito.
-#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
+// Su Windows niente finestra di console, né in release né in debug: il
+// programma è solo interfaccia. I test restano su console così si vede l'esito.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod api;
 mod ask;

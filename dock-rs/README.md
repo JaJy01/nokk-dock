@@ -121,8 +121,9 @@ fotogramma era la causa degli scatti su Windows.
 - La finestra si sposta da sola tenendosi agganciata in alto, dove dice
   `layout.anchor`. Se il sistema non applica subito la misura chiesta, il dock
   se ne accorge e la richiede: la pillola non resta mai tagliata.
-- Su Windows il binario non apre nessuna finestra di console (il crate è
-  compilato come programma con interfaccia, `windows_subsystem = "windows"`) e
+- Su Windows il binario non apre nessuna finestra di console, né in release né
+  in debug (il crate è compilato come programma con interfaccia,
+  `windows_subsystem = "windows"`; solo i test restano su console) e
   il dock **non compare nella barra delle applicazioni né in Alt+Tab** (è una
   finestra strumento, `WS_EX_TOOLWINDOW`): sta nell'area vicino
   all'orologio (tray), con l'icona bianca e nera della N. Clic sinistro
