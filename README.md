@@ -16,8 +16,10 @@ cargo run --release
 
 La barra legge `dock.json` (accanto all'eseguibile o in `%APPDATA%\NOKK`), si
 ritira quando un'altra finestra è a schermo intero e può partire con Windows.
-Il primo avvio chiede l'indirizzo del server NOKK, la chiave API e le sezioni da
-mostrare.
+Su Windows non apre nessuna finestra di console e non si vede nella barra delle
+applicazioni: sta nella tray vicino all'orologio, dove il clic destro apre il
+menu con «Chiedi a NOKK» ed «Esci». Il primo avvio chiede l'indirizzo del server
+NOKK, la chiave API e le sezioni da mostrare.
 
 ## Requisiti
 

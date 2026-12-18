@@ -121,6 +121,14 @@ fotogramma era la causa degli scatti su Windows.
 - La finestra si sposta da sola tenendosi agganciata in alto, dove dice
   `layout.anchor`. Se il sistema non applica subito la misura chiesta, il dock
   se ne accorge e la richiede: la pillola non resta mai tagliata.
+- Su Windows il binario non apre nessuna finestra di console (il crate è
+  compilato come programma con interfaccia, `windows_subsystem = "windows"`) e
+  il dock **non compare nella barra delle applicazioni**: sta nell'area vicino
+  all'orologio (tray), con l'icona bianca e nera della N. Clic sinistro
+  sull'icona apre o chiude il pannello; clic destro apre il menu con «Apri o
+  chiudi il pannello», «Chiedi a NOKK» ed «Esci». Il pulsante «Esci» nelle
+  impostazioni chiude il dock e toglie l'icona dalla tray. Anche la finestra
+  «Chiedi a NOKK» viene lanciata senza console.
 - Attorno alla pillola resta un margine trasparente di 6 px (`layout.margin`, da
   0 a 24): serve agli angoli arrotondati. È spazio **in più**, non tolto al
   disegno: la finestra è pillola + 2× margine, quindi cambiare il margine non
@@ -305,10 +313,10 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
 
 ## Cosa manca
 
-- il pacchetto `.exe`: richiede `cargo build --release` su Windows;
-- l'icona nella tray: serve una dipendenza dedicata, quindi per ora si esce
-dalle impostazioni («Esci») o con Esc. L'avvio automatico invece c'è
-  (`Comportamento → Avvio con Windows`, solo Windows).
+- il pacchetto `.exe`: richiede `cargo build --release` su Windows.
+
+Su Windows l'icona nella tray c'è (dipendenza `tray-icon`); l'avvio automatico
+si accende da `Comportamento → Avvio con Windows`.
 
 ## Struttura
 
@@ -330,7 +338,7 @@ dalle impostazioni («Esci») o con Esc. L'avvio automatico invece c'è
 cargo test
 ```
 
-Quarantadue test coprono la parte senza interfaccia: lettura del file di
+Quarantotto test coprono la parte senza interfaccia: lettura del file di
 configurazione, risposta diretta senza job, polling fino a `complete` con
 `X-API-Key` e cronologia, 401 tradotto, chiave mancante, allegato in base64,
 cronologia nell'ordine giusto, default quando il file non c'è, parse di

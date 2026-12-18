@@ -12,6 +12,8 @@ serde_json = "1.0.154"
 sysinfo = "0.40.5"
 ureq = "3.5.2"
 
-# Solo per l'HWND: serve a togliere il bordo di sistema dalla finestra.
+# Solo su Windows: togliere il bordo di sistema dalla finestra e l'icona
+# dalla tray vicino all'orologio.
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+tray-icon = "0.28"

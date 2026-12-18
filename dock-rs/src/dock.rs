@@ -492,6 +492,9 @@ impl Dock {
             style.spacing.item_spacing = Vec2::new(8.0, 8.0);
             style.visuals.panel_fill = Color32::TRANSPARENT;
         });
+        // Su Windows l'icona vicino all'orologio: il dock non sta nella barra
+        // delle applicazioni, ma nella tray.
+        crate::native::start_tray(&cc.egui_ctx);
 
         Self {
             palette,
@@ -794,6 +797,12 @@ impl Dock {
             if capture {
                 // La finestra si apre già con lo scatto allegato.
                 command.arg("--capture");
+            }
+            // Niente finestra di console che lampeggia.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
             }
             let _ = command.spawn();
         }
@@ -1867,6 +1876,19 @@ impl eframe::App for Dock {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        for action in crate::native::poll_tray() {
+            match action {
+                crate::native::TrayAction::Toggle => {
+                    let next = !self.target_open;
+                    self.set_target(next);
+                    ctx.request_repaint();
+                }
+                crate::native::TrayAction::Ask => self.open_ask_window(false),
+                crate::native::TrayAction::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         self.drain();
         self.debug_sizes(&ctx);
         self.sync_art(&ctx);
@@ -1980,14 +2002,18 @@ pub fn run(opaque: bool) -> eframe::Result {
             .with_decorations(false)
             .with_transparent(!opaque)
             .with_resizable(false)
+            // Niente pulsante nella barra delle applicazioni: il dock sta nella tray.
+            .with_taskbar(false)
             .with_always_on_top(),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "NOKK",
         options,
         Box::new(move |cc| Ok(Box::new(Dock::new(cc, config_path)))),
-    )
+    );
+    crate::native::stop_tray();
+    result
 }
 
 // ---------------------------------------------------------------- controlli

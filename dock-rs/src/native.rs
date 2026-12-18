@@ -319,6 +319,194 @@ pub fn set_autostart(_enabled: bool) -> Result<(), String> {
     Err("l'avvio automatico esiste solo su Windows".to_owned())
 }
 
+// ---------------------------------------------------------------- tray
+
+/// Comandi che arrivano dall'icona nella tray.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayAction {
+    /// Apre o chiude il pannello della barra.
+    Toggle,
+    /// Apre la finestra «Chiedi a NOKK».
+    Ask,
+    /// Chiude il dock.
+    Quit,
+}
+
+/// Icona della tray: cerchio bianco con bordo nero e la lettera N dentro,
+/// così si vede sia sulla barra chiara sia su quella scura.
+/// Quattro campioni per pixel per avere il bordo morbido.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tray_icon_rgba() -> Vec<u8> {
+    const SIZE: u32 = 32;
+    const SAMPLES: u32 = 4;
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let mut white = 0u32;
+            let mut black = 0u32;
+            for sample_y in 0..SAMPLES {
+                for sample_x in 0..SAMPLES {
+                    let px = x as f32 + (sample_x as f32 + 0.5) / SAMPLES as f32 - 16.0;
+                    let py = y as f32 + (sample_y as f32 + 0.5) / SAMPLES as f32 - 16.0;
+                    let distance = (px * px + py * py).sqrt();
+                    if distance <= 15.0 {
+                        if letter_n(px, py) {
+                            black += 1;
+                        } else {
+                            white += 1;
+                        }
+                    }
+                }
+            }
+            let total = (SAMPLES * SAMPLES) as f32;
+            let alpha = ((white + black) as f32 / total * 255.0).round() as u8;
+            if alpha == 0 {
+                pixels.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            // Il nero del bordo e il bianco del cerchio si fondono sul bordo.
+            let light = white as f32 / (white + black) as f32;
+            let value = (light * 245.0).round() as u8;
+            pixels.extend_from_slice(&[value, value, value, alpha]);
+        }
+    }
+    pixels
+}
+
+/// Vero se il punto cade dentro la lettera N disegnata al centro.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn letter_n(px: f32, py: f32) -> bool {
+    if py.abs() > 7.5 {
+        return false;
+    }
+    // Le due gambe verticali.
+    if px >= -6.2 && px <= -2.8 || px >= 2.8 && px <= 6.2 {
+        return true;
+    }
+    // La diagonale, dal basso a sinistra all'alto a destra (o viceversa).
+    let (ax, ay) = (-4.5, 7.5);
+    let (bx, by) = (4.5, -7.5);
+    let (dx, dy) = (bx - ax, by - ay);
+    let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    let nearest_x = ax + dx * t;
+    let nearest_y = ay + dy * t;
+    ((px - nearest_x).powi(2) + (py - nearest_y).powi(2)).sqrt() <= 1.9
+}
+
+/// Crea l'icona vicino all'orologio (tray) con il menu: apri o chiudi il
+/// pannello, chiedi a NOKK, esci. Vero se l'icona è stata messa.
+#[cfg(windows)]
+pub fn start_tray(ctx: &eframe::egui::Context) -> bool {
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let toggle = MenuItem::new("Apri o chiudi il pannello", true, None);
+    let ask = MenuItem::new("Chiedi a NOKK", true, None);
+    let quit = MenuItem::new("Esci", true, None);
+    let separator = PredefinedMenuItem::separator();
+    let Ok(menu) = Menu::with_items(&[&toggle, &ask, &separator, &quit]) else {
+        return false;
+    };
+    let Ok(icon) = tray_icon::Icon::from_rgba(tray_icon_rgba(), 32, 32) else {
+        return false;
+    };
+    let Ok(tray) = tray_icon::TrayIconBuilder::new()
+        .with_tooltip("NOKK Dock")
+        .with_menu(Box::new(menu))
+        .with_icon(icon)
+        .build()
+    else {
+        return false;
+    };
+
+    let repaint = ctx.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |_event| repaint.request_repaint()));
+    let repaint = ctx.clone();
+    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |_event| {
+        repaint.request_repaint();
+    })));
+
+    let state = TrayState {
+        _icon: tray,
+        toggle: toggle.id().clone(),
+        ask: ask.id().clone(),
+        quit: quit.id().clone(),
+    };
+    // L'icona vive solo sul thread dell'interfaccia, come vuole la tray.
+    TRAY.with(|slot| {
+        *slot.borrow_mut() = Some(state);
+    });
+    true
+}
+
+#[cfg(windows)]
+struct TrayState {
+    _icon: tray_icon::TrayIcon,
+    toggle: tray_icon::menu::MenuId,
+    ask: tray_icon::menu::MenuId,
+    quit: tray_icon::menu::MenuId,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static TRAY: std::cell::RefCell<Option<TrayState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Azioni della tray arrivate finora: si leggono a ogni fotogramma.
+#[cfg(windows)]
+pub fn poll_tray() -> Vec<TrayAction> {
+    use tray_icon::menu::MenuEvent;
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+
+    TRAY.with(|slot| {
+        let mut actions = Vec::new();
+        let slot = slot.borrow();
+        let Some(state) = slot.as_ref() else {
+            return actions;
+        };
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == state.quit {
+                actions.push(TrayAction::Quit);
+            } else if event.id == state.ask {
+                actions.push(TrayAction::Ask);
+            } else if event.id == state.toggle {
+                actions.push(TrayAction::Toggle);
+            }
+        }
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                actions.push(TrayAction::Toggle);
+            }
+        }
+        actions
+    })
+}
+
+/// Toglie l'icona dalla tray alla chiusura del dock.
+#[cfg(windows)]
+pub fn stop_tray() {
+    TRAY.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+#[cfg(not(windows))]
+pub fn start_tray(_ctx: &eframe::egui::Context) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn poll_tray() -> Vec<TrayAction> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn stop_tray() {}
+
 /// Niente da ritoccare: gli altri sistemi non disegnano una cornice propria.
 #[cfg(not(windows))]
 pub fn quiet_frame(_frame: &mut eframe::Frame) {}
@@ -326,3 +514,28 @@ pub fn quiet_frame(_frame: &mut eframe::Frame) {}
 /// La scorciatoia globale per ora esiste solo su Windows.
 #[cfg(not(windows))]
 pub fn spawn_quick_ask() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_icon_is_a_white_disc_with_a_black_letter() {
+        let rgba = tray_icon_rgba();
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 32 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        // Angolo fuori dal cerchio: trasparente.
+        assert_eq!(pixel(0, 0)[3], 0);
+        // Dentro il cerchio, lontano dalla lettera: bianco.
+        let white = pixel(16, 9);
+        assert_eq!(white[3], 255);
+        assert!(white[0] > 200);
+        // Sulla gamba sinistra della N: nero.
+        let black = pixel(10, 16);
+        assert_eq!(black[3], 255);
+        assert!(black[0] < 40);
+    }
+}
