@@ -552,7 +552,8 @@ fn clipboard_text() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        return run("powershell", &["-NoProfile", "-Command", "Get-Clipboard"]).ok();
+        // Lettura nativa: niente processo PowerShell a ogni giro.
+        return crate::native::clipboard_text();
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     None
@@ -1173,12 +1174,18 @@ pub fn spawn(settings: WeatherSettings) -> (Receiver<Snapshot>, Sender<WeatherSe
         let Ok(mut components) = sysinfo::Components::new_with_refreshed_list() else {
             return;
         };
+        let mut next_components = Instant::now() + Duration::from_secs(15);
         loop {
             machine.refresh_cpu_usage();
             machine.refresh_memory();
             disks.refresh(true);
             networks.refresh(true);
-            components.refresh(true);
+            // La temperatura su Windows passa da WMI: è la lettura più lenta
+            // di tutte e basta ogni tanto, non a ogni giro.
+            if next_components <= Instant::now() {
+                components.refresh(true);
+                next_components = Instant::now() + Duration::from_secs(15);
+            }
             let (disk_used, disk_total) =
                 disks
                     .iter()

@@ -107,6 +107,20 @@ mod sys {
             filter_min: u32,
             filter_max: u32,
         ) -> i32;
+        pub fn IsClipboardFormatAvailable(format: u32) -> i32;
+        pub fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        pub fn CloseClipboard() -> i32;
+        pub fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+
+    /// Formato «testo» degli appunti (UTF-16).
+    pub const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        pub fn GlobalUnlock(mem: *mut c_void) -> i32;
+        pub fn GlobalSize(mem: *mut c_void) -> usize;
     }
 
     #[link(name = "dwmapi")]
@@ -173,6 +187,17 @@ pub fn tool_window(frame: &mut eframe::Frame) {
     }
 }
 
+/// Ultima volta che il bordo è stato spento, e per quale finestra.
+#[cfg(windows)]
+static BORDER_OFF: std::sync::Mutex<Option<(isize, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Il bordo si spegne di nuovo ogni tanto: winit lo rimette quando cambia
+/// attivazione o tema, ma chiederlo a DWM a ogni fotogramma costa e si sente
+/// durante le animazioni.
+#[cfg(windows)]
+const BORDER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Toglie cornice, ombra e bordo che il sistema disegna attorno alla finestra.
 #[cfg(windows)]
 pub fn quiet_frame(frame: &mut eframe::Frame) {
@@ -181,19 +206,30 @@ pub fn quiet_frame(frame: &mut eframe::Frame) {
     };
     OWN_HWND.store(hwnd as isize, Ordering::Relaxed);
 
-    // Il bordo va spento a ogni fotogramma: winit lo rimette quando cambia
-    // attivazione o tema.
-    let none = sys::DWMWA_COLOR_NONE;
-    unsafe {
-        sys::DwmSetWindowAttribute(
-            hwnd,
-            sys::DWMWA_BORDER_COLOR,
-            &none as *const u32 as *const core::ffi::c_void,
-            core::mem::size_of::<u32>() as u32,
-        );
+    let key = hwnd as isize;
+    let now = std::time::Instant::now();
+    let mut last = BORDER_OFF
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let due = match *last {
+        Some((previous, at)) => previous != key || now.duration_since(at) >= BORDER_EVERY,
+        None => true,
+    };
+    if due {
+        let none = sys::DWMWA_COLOR_NONE;
+        unsafe {
+            sys::DwmSetWindowAttribute(
+                hwnd,
+                sys::DWMWA_BORDER_COLOR,
+                &none as *const u32 as *const core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+        *last = Some((key, now));
     }
+    drop(last);
 
-    if INSTALLED_FOR.load(Ordering::Relaxed) == hwnd as isize {
+    if INSTALLED_FOR.load(Ordering::Relaxed) == key {
         return;
     }
     unsafe {
@@ -539,6 +575,39 @@ pub fn poll_tray() -> Vec<TrayAction> {
         }
         actions
     })
+}
+
+/// Testo negli appunti, letto direttamente da Windows. Prima serviva un
+/// processo PowerShell a ogni lettura: la sua partenza spezzava le animazioni
+/// ogni pochi secondi.
+#[cfg(windows)]
+pub fn clipboard_text() -> Option<String> {
+    unsafe {
+        if sys::IsClipboardFormatAvailable(sys::CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        if sys::OpenClipboard(std::ptr::null_mut::<core::ffi::c_void>()) == 0 {
+            return None;
+        }
+        let handle = sys::GetClipboardData(sys::CF_UNICODETEXT);
+        let pointer = if handle.is_null() {
+            std::ptr::null_mut()
+        } else {
+            sys::GlobalLock(handle) as *mut u16
+        };
+        let text = if pointer.is_null() {
+            None
+        } else {
+            let units = (sys::GlobalSize(handle) / 2).min(1 << 22);
+            let slice = std::slice::from_raw_parts(pointer, units);
+            let end = slice.iter().position(|unit| *unit == 0).unwrap_or(units);
+            let text = String::from_utf16_lossy(&slice[..end]);
+            sys::GlobalUnlock(handle);
+            Some(text)
+        };
+        sys::CloseClipboard();
+        text.filter(|value| !value.trim().is_empty())
+    }
 }
 
 /// Toglie l'icona dalla tray alla chiusura del dock.

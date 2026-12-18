@@ -138,7 +138,9 @@ fotogramma era la causa degli scatti su Windows.
   attorno al notch. Il dock la toglie alla radice (`src/native.rs`): la finestra
   dichiara di non avere area non-client, quindi il sistema non ha cornice da
   disegnare né ombra da proiettare, e il bordo chiaro di Windows 11 viene spento
-  a ogni fotogramma (`DWMWA_BORDER_COLOR` = nessun colore).
+  di nuovo ogni 2 secondi (`DWMWA_BORDER_COLOR` = nessun colore): winit lo
+  rimette solo quando cambia attivazione o tema, e chiederlo a DWM a ogni
+  fotogramma faceva scattare le animazioni.
 - **Ctrl+Alt+Spazio** apre la finestra delle domande da qualunque programma
   (scorciatoia globale registrata all'avvio; se un altro programma la occupa il
   dock continua senza).
@@ -306,10 +308,13 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
   player si rilegge ogni 2 secondi (su Windows è PowerShell), ma la posizione
   avanza col tempo a ogni fotogramma: la barra dei tempi scorre liscia anche tra
   due letture;
-- appunti: `xclip -selection clipboard -o` oppure `wl-paste --no-newline`;
+- appunti: `xclip -selection clipboard -o` oppure `wl-paste --no-newline` su
+  Linux; su Windows si legge direttamente con l'API degli appunti (niente
+  PowerShell a ogni lettura: la sua partenza spezzava le animazioni);
 - batteria: capacità e stato da `/sys/class/power_supply/BAT*`;
-- sistema: CPU, memoria, dischi, rete e sensori con `sysinfo`, ogni 2 secondi,
-  senza avviare processi;
+- sistema: CPU, memoria, dischi e rete con `sysinfo` ogni 2 secondi, senza
+  avviare processi; i sensori (temperatura via WMI su Windows) ogni 15 secondi,
+  perché è la lettura più lenta;
 - meteo: Open-Meteo, con cache nei `refresh_minutes` configurati.
 
 ## Cosa manca
