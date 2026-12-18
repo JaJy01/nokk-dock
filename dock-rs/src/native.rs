@@ -16,6 +16,14 @@ mod sys {
     use core::ffi::c_void;
 
     pub const GWLP_WNDPROC: i32 = -4;
+    pub const GWL_EXSTYLE: i32 = -20;
+    pub const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    pub const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    pub const SWP_NOSIZE: u32 = 0x0001;
+    pub const SWP_NOMOVE: u32 = 0x0002;
+    pub const SWP_NOZORDER: u32 = 0x0004;
+    pub const SWP_NOACTIVATE: u32 = 0x0010;
+    pub const SWP_FRAMECHANGED: u32 = 0x0020;
     pub const WM_NCCALCSIZE: u32 = 0x0083;
     pub const WM_HOTKEY: u32 = 0x0312;
     pub const MOD_ALT: u32 = 0x0001;
@@ -64,6 +72,16 @@ mod sys {
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
+        pub fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+        pub fn SetWindowPos(
+            hwnd: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
         pub fn CallWindowProcW(
             previous: isize,
             hwnd: *mut c_void,
@@ -112,18 +130,55 @@ static INSTALLED_FOR: AtomicIsize = AtomicIsize::new(0);
 #[cfg(windows)]
 static OWN_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// Finestra nativa (HWND) di questa finestra egui.
+#[cfg(windows)]
+fn window_hwnd(frame: &eframe::Frame) -> Option<*mut core::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    let handle = frame.window_handle().ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    Some(win32.hwnd.get() as *mut core::ffi::c_void)
+}
+
+/// Rende la finestra una «finestra strumento»: non compare in Alt+Tab e non
+/// ha pulsante nella barra delle applicazioni, come un pannello di sistema.
+#[cfg(windows)]
+pub fn tool_window(frame: &mut eframe::Frame) {
+    let Some(hwnd) = window_hwnd(frame) else {
+        return;
+    };
+    let style = unsafe { sys::GetWindowLongPtrW(hwnd, sys::GWL_EXSTYLE) };
+    if style & sys::WS_EX_TOOLWINDOW != 0 && style & sys::WS_EX_APPWINDOW == 0 {
+        return;
+    }
+    let wanted = (style | sys::WS_EX_TOOLWINDOW) & !sys::WS_EX_APPWINDOW;
+    unsafe {
+        sys::SetWindowLongPtrW(hwnd, sys::GWL_EXSTYLE, wanted);
+        // Il cambio di stile arriva alla barra e ad Alt+Tab solo con questo avviso.
+        sys::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            sys::SWP_NOMOVE
+                | sys::SWP_NOSIZE
+                | sys::SWP_NOZORDER
+                | sys::SWP_NOACTIVATE
+                | sys::SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Toglie cornice, ombra e bordo che il sistema disegna attorno alla finestra.
 #[cfg(windows)]
 pub fn quiet_frame(frame: &mut eframe::Frame) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-
-    let Ok(handle) = frame.window_handle() else {
+    let Some(hwnd) = window_hwnd(frame) else {
         return;
     };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
     OWN_HWND.store(hwnd as isize, Ordering::Relaxed);
 
     // Il bordo va spento a ogni fotogramma: winit lo rimette quando cambia
@@ -510,6 +565,10 @@ pub fn stop_tray() {}
 /// Niente da ritoccare: gli altri sistemi non disegnano una cornice propria.
 #[cfg(not(windows))]
 pub fn quiet_frame(_frame: &mut eframe::Frame) {}
+
+/// La finestra strumento esiste solo su Windows.
+#[cfg(not(windows))]
+pub fn tool_window(_frame: &mut eframe::Frame) {}
 
 /// La scorciatoia globale per ora esiste solo su Windows.
 #[cfg(not(windows))]

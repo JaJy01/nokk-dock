@@ -1911,6 +1911,8 @@ impl eframe::App for Dock {
         // La cornice che il sistema disegna attorno alla finestra non c'entra
         // con la pillola: si spegne (e si tiene spenta) a ogni fotogramma.
         crate::native::quiet_frame(frame);
+        // Finestra strumento: il dock non compare in Alt+Tab.
+        crate::native::tool_window(frame);
         // L'orologio deve avanzare anche senza eventi; mentre suona la musica
         // nella scheda aperta si disegna spesso, così la barra dei tempi scorre.
         let live = self.target_open && self.tab == Tab::Music && self.snapshot.music.playing();

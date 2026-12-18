@@ -123,7 +123,8 @@ fotogramma era la causa degli scatti su Windows.
   se ne accorge e la richiede: la pillola non resta mai tagliata.
 - Su Windows il binario non apre nessuna finestra di console (il crate è
   compilato come programma con interfaccia, `windows_subsystem = "windows"`) e
-  il dock **non compare nella barra delle applicazioni**: sta nell'area vicino
+  il dock **non compare nella barra delle applicazioni né in Alt+Tab** (è una
+  finestra strumento, `WS_EX_TOOLWINDOW`): sta nell'area vicino
   all'orologio (tray), con l'icona bianca e nera della N. Clic sinistro
   sull'icona apre o chiude il pannello; clic destro apre il menu con «Apri o
   chiudi il pannello», «Chiedi a NOKK» ed «Esci». Il pulsante «Esci» nelle
