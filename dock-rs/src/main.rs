@@ -2,6 +2,7 @@
 //!
 //!     dock-rs                     barra compatta, si apre al passaggio del mouse
 //!     dock-rs --ask-window        finestra di richiesta
+//!     dock-rs --ask-window --voice  pannello vocale (registra e chiede a voce)
 //!     dock-rs --opaque            senza trasparenza (server senza compositor)
 //!
 //! La configurazione è `dock.json` (XDG su Linux, APPDATA su Windows).
@@ -16,6 +17,8 @@ mod capture;
 mod data;
 mod dock;
 mod native;
+mod power;
+mod voice;
 
 /// Su Windows i controlli media passano da PowerShell e WinRT.
 #[cfg(windows)]

@@ -116,11 +116,16 @@ mod sys {
     /// Formato «testo» degli appunti (UTF-16).
     pub const CF_UNICODETEXT: u32 = 13;
 
+    pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GlobalLock(mem: *mut c_void) -> *mut c_void;
         pub fn GlobalUnlock(mem: *mut c_void) -> i32;
         pub fn GlobalSize(mem: *mut c_void) -> usize;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
     }
 
     #[link(name = "dwmapi")]
@@ -263,7 +268,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// Ctrl+Alt+Spazio apre la finestra delle domande, da qualunque programma.
+/// Ctrl+Alt+Spazio apre il pannello vocale, da qualunque programma.
 #[cfg(windows)]
 pub fn spawn_quick_ask() {
     std::thread::spawn(|| unsafe {
@@ -279,7 +284,7 @@ pub fn spawn_quick_ask() {
             }
             if let Ok(exe) = std::env::current_exe() {
                 let mut command = std::process::Command::new(exe);
-                command.arg("--ask-window");
+                command.arg("--ask-window").arg("--voice");
                 // Niente finestra di console che lampeggia.
                 {
                     use std::os::windows::process::CommandExt;
@@ -290,6 +295,23 @@ pub fn spawn_quick_ask() {
         }
     });
 }
+
+/// Abbassa (o riporta alla normalita') la priorita' del processo: serve durante
+/// un gioco a schermo intero per lasciare CPU alle altre applicazioni.
+#[cfg(windows)]
+pub fn set_process_low_priority(low: bool) {
+    unsafe {
+        let class = if low {
+            sys::BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            sys::NORMAL_PRIORITY_CLASS
+        };
+        sys::SetPriorityClass(sys::GetCurrentProcess(), class);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_process_low_priority(_low: bool) {}
 
 /// Vero quando la finestra in primo piano occupa tutto lo schermo: la barra in
 /// quel caso si ritira (se `layout.auto_hide` è acceso).
