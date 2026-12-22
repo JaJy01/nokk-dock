@@ -2114,42 +2114,72 @@ impl Dock {
                         .color(palette.muted),
                 );
 
-                // Controllo del desktop: tre modalità salvate in nokk.desktop.
+                // Controllo del desktop: vive nella dock, tre modalità in nokk.desktop.
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("Controllo del desktop")
                         .size(10.5)
                         .color(palette.muted),
                 );
-                let desktop = crate::api::ApiConfig::from_value(&self.root).desktop;
+                let desktop = crate::desktop::DesktopMode::from_root(&self.root);
                 ui.horizontal(|ui| {
-                    for (key, name) in [
-                        ("off", "Spento"),
-                        ("ask", "Chiedi prima"),
-                        ("on", "Acceso"),
-                    ] {
-                        if chip(ui, name, desktop == key, &palette) {
-                            section(&mut self.root, "nokk")["desktop"] =
-                                Value::String(key.to_owned());
+                    for mode in crate::desktop::DesktopMode::ALL {
+                        if chip(ui, mode.label(), desktop == mode, &palette) {
+                            mode.write_to(&mut self.root);
                             self.save();
                         }
                     }
                 });
                 ui.label(
-                    RichText::new(match desktop.as_str() {
-                        "ask" => {
-                            "Chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione sul desktop."
-                        }
-                        "on" => {
-                            "NOKK esegue le azioni sul desktop senza chiedere conferma."
-                        }
-                        _ => {
-                            "NOKK non esegue azioni sul desktop e, se glielo chiedi, risponde che il controllo è spento."
-                        }
-                    })
+                    RichText::new(desktop.description())
+                        .size(9.0)
+                        .color(palette.muted),
+                );
+                ui.label(
+                    RichText::new(
+                        "Funziona nella dock senza server NOKK: puoi chiedere «cattura lo schermo», «leggi lo schermo», «muovi il mouse a 800 400», «clicca a 800 400», «scrivi: ciao», «apri blocco note».",
+                    )
                     .size(9.0)
                     .color(palette.muted),
                 );
+                ui.horizontal(|ui| {
+                    if chip(ui, "Ferma", false, &palette) {
+                        crate::desktop::request_stop(&self.config_path);
+                        self.notice = Some(
+                            "Arresto richiesto: l'azione sul desktop in corso si ferma subito."
+                                .to_owned(),
+                        );
+                    }
+                    ui.label(
+                        RichText::new("Interrompe subito un'azione in corso.")
+                            .size(9.0)
+                            .color(palette.muted),
+                    );
+                });
+                let entries = crate::desktop::recent_log(&self.config_path, 8);
+                ui.label(
+                    RichText::new("Ultime azioni sul desktop")
+                        .size(10.0)
+                        .color(palette.muted),
+                );
+                if entries.is_empty() {
+                    ui.label(
+                        RichText::new("Nessuna azione registrata.")
+                            .size(9.0)
+                            .color(palette.muted),
+                    );
+                } else {
+                    for entry in entries {
+                        let line = format!(
+                            "{} · {} · {}",
+                            entry.time,
+                            if entry.ok { "eseguita" } else { "bloccata" },
+                            crate::small::compact_text(&entry.summary, 80)
+                        );
+                        ui.label(RichText::new(line).size(9.0).color(palette.muted))
+                            .on_hover_text(entry.detail);
+                    }
+                }
                 ui.add_space(2.0);
 
                 // Forma e posizione stanno in alto: sono le prime cose da

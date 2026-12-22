@@ -16,6 +16,7 @@ mod api;
 mod ask;
 mod capture;
 mod data;
+mod desktop;
 mod dock;
 mod native;
 mod power;

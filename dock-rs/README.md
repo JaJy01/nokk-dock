@@ -258,7 +258,7 @@ subito e finisce in `dock.json`.
 | Accento | `theme.accent`: bianco, blu, ambra, menta, arancio o rosa; «automatico» toglie la chiave e torna al colore del preset |
 | Voce | `voice.sensitivity` (levetta 1–10, 5 = normale) e `voice.mic` (microfono scelto, vuoto = predefinito del sistema); si salvano e si applicano subito a wake word e parlato. «Prova wake word» ascolta «hey nokk» (accetta anche il suono «nock»), mostra il livello del suono e l'esito; «Controlla livello» mostra se il microfono scelto riceve suono. Se il microfono salvato non c'è più si torna al predefinito senza errori |
 | Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
-| Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vale subito, anche a finestra «Chiedi a NOKK» già aperta |
+| Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vive nella dock e funziona senza server NOKK: screenshot e OCR, mouse, tastiera, app, finestre e WhatsApp. Insieme ci sono il pulsante «Ferma» (arresto immediato) e l'elenco delle ultime azioni (`desktop-log.json`); vale subito, anche a finestra «Chiedi a NOKK» già aperta |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
 | Dimensioni | `theme.radius` e `layout.*`: angoli, larghezza e altezza della pillola e del pannello, margine trasparente |
@@ -353,7 +353,7 @@ configurazione del dock.
 | `nokk.api_key` | vuoto | header `X-API-Key`; senza chiave la finestra lo dice e non invia |
 | `nokk.mode` | vuoto | modalità passata nel payload (`codice`, `studio`, `analista`) |
 | `nokk.timeout` | `240` | secondi massimi di attesa per l'intera richiesta (30–900) |
-| `nokk.desktop` | `off` | controllo del desktop: `off` (spento, nessuna azione), `ask` (chiede conferma prima di ogni azione nel pannello «Chiedi a NOKK») o `on` (acceso). Si cambia da Impostazioni → Controllo del desktop e vale subito |
+| `nokk.desktop` | `off` | controllo del desktop nella dock, senza server NOKK: `off` (spento, nessuna azione), `ask` (chiede conferma prima di ogni azione nel pannello «Chiedi a NOKK») o `on` (acceso). Si cambia da Impostazioni → Controllo del desktop e vale subito. Le ultime 20 azioni finiscono in `desktop-log.json` accanto a `dock.json`; «Ferma» scrive `desktop-stop` e interrompe l'azione in corso |
 | `weather.city` | `Roma` | città geocodificata da Open-Meteo |
 | `weather.latitude` / `longitude` | vuoti | se presenti saltano la geocodifica |
 | `weather.units` | `metric` | `metric` o `imperial` (°C/°F, km/h/mph) |
@@ -443,13 +443,14 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Settanta test coprono la parte senza interfaccia: indirizzi di `/power` e
+Ottanta test coprono la parte senza interfaccia: indirizzi di `/power` e
 permesso del pannello impostazioni, lettura del file di
 configurazione (compresi microfono e sensibilità della voce, `voice.enabled`,
 `nokk.desktop`, i livelli di soglia, il ritorno al microfono predefinito
 quando quello scelto non c'è e il riconoscimento di «hey nokk» anche come
-«nock»), modalità desktop inviata con ogni domanda, conferma desktop
-segnalata alla finestra e inviata con `POST .../approval`, chiusura a 10
+«nock»), controllo del desktop locale (spento/chiedi/acceso, arresto «Ferma»,
+log breve, parse dei comandi, nomi dei contatti), nessun `desktop_mode`
+nella richiesta di chat, chiusura a 10
 secondi sospesa mentre si scrive, risposta diretta senza job, polling fino a
 `complete` con `X-API-Key` e cronologia, 401 tradotto, chiave mancante,
 allegato in base64,

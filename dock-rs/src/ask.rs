@@ -130,8 +130,8 @@ struct AskApp {
     typing_paused: bool,
     /// Conferma in attesa per un'azione sul desktop.
     approval: Option<ApprovalCard>,
-    /// Esito dell'invio della conferma, dal thread della rete.
-    approval_result: Option<Receiver<(bool, Result<(), String>)>>,
+    /// Un'azione sul desktop è in esecuzione: si può fermare con «Ferma».
+    desktop_running: bool,
     /// File di configurazione: a ogni invio si rilegge la modalità desktop.
     config_path: std::path::PathBuf,
     /// Finestra piccola in basso (wake word): niente pannello grande.
@@ -161,8 +161,8 @@ struct Exchange {
 
 /// Richiesta di conferma per un'azione sul desktop.
 struct ApprovalCard {
-    job_id: String,
-    action_id: String,
+    question: String,
+    request: crate::desktop::Request,
     summary: String,
     state: ApprovalState,
 }
@@ -351,7 +351,7 @@ impl AskApp {
             input_focused: false,
             typing_paused: false,
             approval: None,
-            approval_result: None,
+            desktop_running: false,
             config_path: args.config.clone(),
             small,
             small_cfg,
@@ -380,6 +380,12 @@ impl AskApp {
             self.status = "Scrivi una domanda prima di inviare.".to_owned();
             return;
         }
+        // Il controllo del desktop vive nella dock: questi comandi funzionano
+        // anche senza server NOKK e non passano dall'API.
+        if let Some(request) = crate::desktop::parse(&text) {
+            self.submit_desktop(ctx, text, request);
+            return;
+        }
         if !self.api.configured() {
             self.status = if self.api.api_key.is_empty() {
                 "Chiave API mancante: creala in NOKK → Impostazioni → API.".to_owned()
@@ -387,13 +393,6 @@ impl AskApp {
                 "Indica l'indirizzo di NOKK in dock.json.".to_owned()
             };
             return;
-        }
-        // La modalità del controllo desktop si rilegge a ogni invio: la scelta
-        // fatta nelle impostazioni vale subito, anche a finestra già aperta.
-        if let Ok(text) = std::fs::read_to_string(&self.config_path) {
-            if let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) {
-                self.api.desktop = ApiConfig::from_value(&root).desktop;
-            }
         }
         // Se stava ascoltando, la registrazione si ferma subito e il microfono
         // si libera: da qui in poi conta solo il testo inviato.
@@ -438,55 +437,10 @@ impl AskApp {
 
     /// Svuota la coda degli eventi arrivati dal thread della richiesta.
     fn pump(&mut self) {
-        let approval_outcome = match &self.approval_result {
-            Some(rx) => Some(rx.try_recv()),
-            None => None,
-        };
-        match approval_outcome {
-            Some(Ok((approved, outcome))) => {
-                self.approval_result = None;
-                if let Some(card) = self.approval.as_mut() {
-                    match outcome {
-                        Ok(()) => {
-                            card.state = ApprovalState::Done(approved);
-                            self.status = if approved {
-                                "Confermato: eseguo l'azione sul desktop…".to_owned()
-                            } else {
-                                "Rifiutato: nessuna azione sul desktop.".to_owned()
-                            };
-                        }
-                        Err(message) => {
-                            card.state = ApprovalState::Failed(message.clone());
-                            self.status = format!("Conferma non inviata: {message}");
-                        }
-                    }
-                }
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.approval_result = None;
-                if let Some(card) = self.approval.as_mut() {
-                    card.state = ApprovalState::Failed("Conferma non inviata.".to_owned());
-                }
-            }
-            Some(Err(TryRecvError::Empty)) | None => {}
-        }
         let Some(rx) = &self.worker else { return };
         loop {
             match rx.try_recv() {
                 Ok(AskEvent::Status(text)) => self.status = text,
-                Ok(AskEvent::Approval {
-                    job_id,
-                    action_id,
-                    summary,
-                }) => {
-                    self.approval = Some(ApprovalCard {
-                        job_id,
-                        action_id,
-                        summary,
-                        state: ApprovalState::Waiting,
-                    });
-                    self.status = "NOKK chiede conferma prima di agire sul desktop.".to_owned();
-                }
                 Ok(AskEvent::Partial(text)) => {
                     self.status = format!("NOKK sta scrivendo… {} caratteri", text.chars().count());
                     self.streaming = Some(text);
@@ -507,7 +461,7 @@ impl AskApp {
                     self.idle_deadline = None;
                     self.follow_up = self.conversation_mode;
                     self.approval = None;
-                    self.approval_result = None;
+                    self.desktop_running = false;
                     self.status = "Risposta pronta.".to_owned();
                 }
                 Ok(AskEvent::Error(message)) => {
@@ -522,41 +476,139 @@ impl AskApp {
                     self.idle_deadline = None;
                     self.follow_up = self.conversation_mode;
                     self.approval = None;
-                    self.approval_result = None;
+                    self.desktop_running = false;
                     self.status = "Richiesta non riuscita.".to_owned();
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.busy = false;
+                    self.desktop_running = false;
                     self.approval = None;
-                    self.approval_result = None;
                     break;
                 }
             }
         }
     }
 
-    /// Invia la risposta (sì/no) alla richiesta di conferma sul thread della rete.
+    /// Controllo del desktop: legge le impostazioni e decide se rifiutare,
+    /// chiedere conferma o eseguire subito. Nessuna azione salta questo passo.
+    fn submit_desktop(
+        &mut self,
+        ctx: &egui::Context,
+        question: String,
+        request: crate::desktop::Request,
+    ) {
+        if self.voice.take().is_some() {
+            crate::voice::notify_settings_changed();
+        }
+        self.idle_deadline = None;
+        self.typing_paused = false;
+        self.question.clear();
+        self.streaming = None;
+        let mode = crate::desktop::DesktopMode::from_file(&self.config_path);
+        match crate::desktop::gate(mode, request) {
+            crate::desktop::Gate::Refused(reason) => {
+                crate::desktop::log_refused(&self.config_path, "Comando desktop", &reason);
+                self.conversation.push(Exchange {
+                    question,
+                    answer: reason.clone(),
+                    error: true,
+                });
+                self.has_reply = true;
+                self.follow_up = self.conversation_mode;
+                self.approval = None;
+                self.busy = false;
+                self.status = reason;
+            }
+            crate::desktop::Gate::Confirm(request) => {
+                let summary = request.summary.clone();
+                self.pending = Some(question.clone());
+                self.approval = Some(ApprovalCard {
+                    question,
+                    request,
+                    summary,
+                    state: ApprovalState::Waiting,
+                });
+                self.busy = true;
+                self.status = "La dock chiede conferma prima di agire sul desktop.".to_owned();
+            }
+            crate::desktop::Gate::Run(request) => {
+                self.start_desktop_job(ctx, question, request);
+            }
+        }
+    }
+
+    /// Avvia l'azione sul desktop su un thread: l'interfaccia resta viva e il
+    /// pulsante «Ferma» può interromperla.
+    fn start_desktop_job(
+        &mut self,
+        ctx: &egui::Context,
+        question: String,
+        request: crate::desktop::Request,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.worker = Some(rx);
+        self.busy = true;
+        self.desktop_running = true;
+        self.pending = Some(question);
+        self.streaming = None;
+        self.attachment = None;
+        self.approval = None;
+        self.follow_up = false;
+        self.idle_deadline = None;
+        self.voice = None;
+        self.status = "Eseguo l'azione sul desktop…".to_owned();
+        let config_path = self.config_path.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AskEvent::Status("Eseguo l'azione sul desktop…".to_owned()));
+            match crate::desktop::execute(&request, &config_path) {
+                Ok(message) => {
+                    let _ = tx.send(AskEvent::Reply(message));
+                }
+                Err(message) => {
+                    let _ = tx.send(AskEvent::Error(message));
+                }
+            }
+            repaint.request_repaint();
+        });
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+
+    /// Risposta (sì/no) alla richiesta di conferma locale.
     fn respond_approval(&mut self, ctx: &egui::Context, approved: bool) {
-        let Some(card) = self.approval.as_mut() else {
+        let Some(card) = self.approval.as_ref() else {
             return;
         };
         if !matches!(card.state, ApprovalState::Waiting | ApprovalState::Failed(_)) {
             return;
         }
-        let job_id = card.job_id.clone();
-        let action_id = card.action_id.clone();
-        card.state = ApprovalState::Sending;
-        let api = self.api.clone();
-        let (tx, rx) = mpsc::channel();
-        self.approval_result = Some(rx);
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let outcome = crate::api::approve(&api, &job_id, &action_id, approved);
-            let _ = tx.send((approved, outcome));
-            repaint.request_repaint();
-        });
-        ctx.request_repaint_after(Duration::from_millis(120));
+        if approved {
+            let question = card.question.clone();
+            let request = card.request.clone();
+            if let Some(card) = self.approval.as_mut() {
+                card.state = ApprovalState::Sending;
+            }
+            self.start_desktop_job(ctx, question, request);
+        } else {
+            let summary = card.summary.clone();
+            let question = card.question.clone();
+            if let Some(card) = self.approval.as_mut() {
+                card.state = ApprovalState::Done(false);
+            }
+            self.pending = None;
+            self.busy = false;
+            let answer = format!("Rifiutato: nessuna azione sul desktop ({summary}).");
+            crate::desktop::log_refused(&self.config_path, &summary, "Rifiutato dall'utente.");
+            self.conversation.push(Exchange {
+                question,
+                answer: answer.clone(),
+                error: false,
+            });
+            self.has_reply = true;
+            self.follow_up = self.conversation_mode;
+            self.status = answer;
+        }
     }
 
     /// Fa sparire la finestra, scatta lo schermo e riappare con l'allegato.
@@ -1202,7 +1254,7 @@ impl AskApp {
                                 ApprovalState::Waiting | ApprovalState::Failed(_) => {
                                     ui.label(
                                         RichText::new(
-                                            "NOKK chiede conferma prima di eseguire un'azione sul desktop:",
+                                            "La dock chiede conferma prima di eseguire un'azione sul desktop:",
                                         )
                                         .size(13.5)
                                         .color(self.palette.text),
@@ -1218,7 +1270,7 @@ impl AskApp {
                                         ui.add_space(4.0);
                                         ui.label(
                                             RichText::new(format!(
-                                                "Conferma non inviata: {message}"
+                                                "Azione non eseguita: {message}"
                                             ))
                                             .size(11.5)
                                             .color(self.palette.danger),
@@ -1246,7 +1298,7 @@ impl AskApp {
                                 }
                                 ApprovalState::Sending => {
                                     ui.label(
-                                        RichText::new("Invio la risposta\u{2026}")
+                                        RichText::new("Eseguo l'azione\u{2026}")
                                             .size(13.5)
                                             .color(self.palette.text),
                                     );
@@ -1319,6 +1371,16 @@ impl AskApp {
         if pill(ui, chip, label, false, &self.palette).clicked() {
             let ctx = ui.ctx().clone();
             self.copy_answer(&ctx);
+        }
+        if self.desktop_running {
+            let stop = Rect::from_min_size(
+                egui::pos2(chip.left() - 8.0 - 70.0, chip.top()),
+                Vec2::new(70.0, chip.height()),
+            );
+            if pill(ui, stop, "Ferma", false, &self.palette).clicked() {
+                crate::desktop::request_stop(&self.config_path);
+                self.status = "Arresto richiesto: l'azione si ferma subito.".to_owned();
+            }
         }
     }
 
@@ -1489,6 +1551,13 @@ impl AskApp {
                 }
                 None => {
                     body.label(RichText::new("Sta pensando…").size(12.0).color(palette.muted));
+                }
+            }
+            if self.desktop_running {
+                let (stop, _) = body.allocate_exact_size(Vec2::new(64.0, 24.0), egui::Sense::hover());
+                if pill(&mut body, stop, "Ferma", false, &palette).clicked() {
+                    crate::desktop::request_stop(&self.config_path);
+                    self.status = "Arresto richiesto: l'azione si ferma subito.".to_owned();
                 }
             }
         } else if let Some(exchange) = self.conversation.last() {

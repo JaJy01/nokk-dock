@@ -23,8 +23,6 @@ pub struct ApiConfig {
     pub api_key: String,
     pub mode: String,
     pub timeout: Duration,
-    /// Controllo del desktop: `off` (predefinito), `ask` o `on`.
-    pub desktop: String,
 }
 
 impl Default for ApiConfig {
@@ -34,14 +32,12 @@ impl Default for ApiConfig {
             api_key: String::new(),
             mode: String::new(),
             timeout: Duration::from_secs(240),
-            desktop: "off".to_owned(),
         }
     }
 }
 
 impl ApiConfig {
-    /// Legge `nokk.base_url`, `nokk.api_key`, `nokk.mode`, `nokk.timeout` e
-    /// `nokk.desktop` (`off` se manca).
+    /// Legge `nokk.base_url`, `nokk.api_key`, `nokk.mode` e `nokk.timeout`.
     pub fn from_value(root: &Value) -> Self {
         let mut config = Self::default();
         let Some(nokk) = root.get("nokk").and_then(Value::as_object) else {
@@ -61,12 +57,6 @@ impl ApiConfig {
         }
         if let Some(value) = nokk.get("timeout").and_then(Value::as_u64) {
             config.timeout = Duration::from_secs(value.clamp(30, 900));
-        }
-        if let Some(value) = nokk.get("desktop").and_then(Value::as_str) {
-            let mode = value.trim();
-            if matches!(mode, "off" | "ask" | "on") {
-                config.desktop = mode.to_owned();
-            }
         }
         config
     }
@@ -157,12 +147,6 @@ pub enum AskEvent {
     Partial(String),
     Reply(String),
     Error(String),
-    /// NOKK chiede il consenso prima di un'azione sul desktop.
-    Approval {
-        job_id: String,
-        action_id: String,
-        summary: String,
-    },
 }
 
 fn message_for(body: &Value) -> String {
@@ -377,7 +361,6 @@ pub fn ask(
     if !config.mode.trim().is_empty() {
         payload.insert("mode".to_owned(), json!(config.mode.trim()));
     }
-    payload.insert("desktop_mode".to_owned(), json!(config.desktop));
     let payload = Value::Object(payload);
     let url = format!("{}{API_PREFIX}/chat", config.base_url);
     on_event(AskEvent::Status("NOKK sta pensando…".to_owned()));
@@ -410,7 +393,6 @@ fn wait_job(
 ) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
     let mut last_partial = String::new();
-    let mut last_approval = String::new();
     let url = format!("{}{API_PREFIX}/jobs/{job_id}", config.base_url);
     while Instant::now() < deadline {
         let (status, body) = call(agent, "GET", &url, &config.api_key, None)?;
@@ -435,35 +417,9 @@ fn wait_job(
             }
             Some("cancelled") => return Err("Richiesta annullata.".to_owned()),
             Some("awaiting_approval") => {
-                let action = body.get("action");
-                let desktop = action
-                    .and_then(|value| value.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("desktop");
-                if !desktop {
-                    return Err("NOKK attende l'approvazione di un comando: aprilo nel \
-                                browser per confermare, poi riprova."
-                        .to_owned());
-                }
-                let action_id = action
-                    .and_then(|value| value.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if !action_id.is_empty() && action_id != last_approval {
-                    last_approval = action_id.clone();
-                    let summary = action
-                        .and_then(|value| value.get("summary"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or("Azione sul desktop")
-                        .to_owned();
-                    on_event(AskEvent::Approval {
-                        job_id: job_id.to_owned(),
-                        action_id,
-                        summary,
-                    });
-                }
+                return Err("NOKK attende l'approvazione di un comando: aprilo nel \
+                            browser per confermare, poi riprova."
+                    .to_owned());
             }
             _ => {
                 let partial = body
@@ -479,23 +435,6 @@ fn wait_job(
         std::thread::sleep(POLL_INTERVAL);
     }
     Err("NOKK non ha risposto entro il tempo massimo. Controlla la pagina di NOKK.".to_owned())
-}
-
-/// Manda la risposta dell'utente alla richiesta di conferma di un job.
-pub fn approve(
-    config: &ApiConfig,
-    job_id: &str,
-    action_id: &str,
-    approved: bool,
-) -> Result<(), String> {
-    let agent = agent(Duration::from_secs(30));
-    let url = format!("{}{API_PREFIX}/jobs/{job_id}/approval", config.base_url);
-    let payload = json!({"action_id": action_id, "approved": approved});
-    let (status, body) = call(&agent, "POST", &url, &config.api_key, Some(&payload))?;
-    if status >= 400 {
-        return Err(error_message(status, &body));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -567,7 +506,7 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("nokk-api-{}.json", std::process::id()));
         std::fs::write(
             &temp,
-            r#"{"nokk":{"base_url":"http://10.0.0.5:9000/","api_key":" nokk_abc ","mode":"codice","timeout":60,"desktop":"ask"}}"#,
+            r#"{"nokk":{"base_url":"http://10.0.0.5:9000/","api_key":" nokk_abc ","mode":"codice","timeout":60}}"#,
         )
         .unwrap();
         let config = ApiConfig::from_file(&temp);
@@ -575,7 +514,6 @@ mod tests {
         assert_eq!(config.api_key, "nokk_abc");
         assert_eq!(config.mode, "codice");
         assert_eq!(config.timeout, Duration::from_secs(60));
-        assert_eq!(config.desktop, "ask");
         assert!(config.configured());
         let _ = std::fs::remove_file(&temp);
     }
@@ -584,69 +522,25 @@ mod tests {
     fn missing_config_file_keeps_defaults() {
         let config = ApiConfig::from_file(Path::new("/nonexistent/dock.json"));
         assert_eq!(config.base_url, "http://127.0.0.1:8000");
-        assert_eq!(config.desktop, "off");
         assert!(!config.configured());
     }
 
     #[test]
-    fn desktop_mode_is_sent_with_each_question() {
-        let (base, requests) = serve(vec![
-            (200, r#"{"reply":"Ciao."}"#),
-            (200, r#"{"reply":"Ciao."}"#),
-        ]);
-        let mut config = config(base);
-        ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
-        let first = requests.recv().unwrap();
-        assert!(first.contains("\"desktop_mode\":\"off\""), "{first}");
-        config.desktop = "ask".to_owned();
-        ask(&config, "Apri Blocco note", None, &[], &|_event| {}).unwrap();
-        let second = requests.recv().unwrap();
-        assert!(second.contains("\"desktop_mode\":\"ask\""), "{second}");
-        let parsed = ApiConfig::from_value(&json!({"nokk": {"desktop": "on"}}));
-        assert_eq!(parsed.desktop, "on");
-        let fallback = ApiConfig::from_value(&json!({"nokk": {"desktop": "boh"}}));
-        assert_eq!(fallback.desktop, "off");
+    fn desktop_mode_is_not_sent_to_the_server() {
+        let (base, requests) = serve(vec![(200, r#"{"reply":"Ciao."}"#)]);
+        ask(&config(base), "Apri Blocco note", None, &[], &|_event| {}).unwrap();
+        let request = requests.recv().unwrap();
+        assert!(!request.contains("desktop_mode"), "{request}");
     }
 
     #[test]
-    fn desktop_approval_is_reported_to_the_window() {
+    fn server_approval_still_points_to_the_browser() {
         let (base, _requests) = serve(vec![
             (200, r#"{"job_id":"job-1"}"#),
-            (200, r#"{"status":"awaiting_approval","action":{"id":"a1","kind":"desktop","summary":"Aprire l'app «notepad»"}}"#),
-            (200, r#"{"status":"running"}"#),
-            (200, r#"{"status":"complete","reply":"Fatto."}"#),
+            (200, r#"{"status":"awaiting_approval"}"#),
         ]);
-        let approvals = std::sync::Mutex::new(Vec::new());
-        let reply = ask(&config(base), "Apri Blocco note", None, &[], &|event| {
-            if let AskEvent::Approval {
-                job_id,
-                action_id,
-                summary,
-            } = event
-            {
-                approvals
-                    .lock()
-                    .unwrap()
-                    .push((job_id, action_id, summary));
-            }
-        })
-        .unwrap();
-        self::tests::assert_eq_str(&reply, "Fatto.");
-        let approvals = approvals.lock().unwrap();
-        assert_eq!(approvals.len(), 1);
-        assert_eq!(approvals[0].0, "job-1");
-        assert_eq!(approvals[0].1, "a1");
-        assert_eq!(approvals[0].2, "Aprire l'app «notepad»");
-    }
-
-    #[test]
-    fn approving_a_desktop_action_posts_the_choice() {
-        let (base, requests) = serve(vec![(200, r#"{"ok":true}"#)]);
-        approve(&config(base), "job-1", "a1", true).unwrap();
-        let request = requests.recv().unwrap();
-        assert!(request.contains("POST /api/v1/jobs/job-1/approval"), "{request}");
-        assert!(request.contains("\"action_id\":\"a1\""), "{request}");
-        assert!(request.contains("\"approved\":true"), "{request}");
+        let error = ask(&config(base), "Comando", None, &[], &|_event| {}).unwrap_err();
+        assert!(error.contains("browser"), "{error}");
     }
 
     #[test]
