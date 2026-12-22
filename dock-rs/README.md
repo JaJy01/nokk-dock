@@ -267,6 +267,14 @@ subito e finisce in `dock.json`.
 | Schede | l'elenco `widgets`: una scheda spenta sparisce dal rail e dalla pillola, l'ultima non si può spegnere |
 | Città del meteo | `weather.city`; latitudine e longitudine vengono azzerate e ricalcolate |
 
+Il **modello AI** non si sceglie dal dock: apri la pagina web di NOKK
+(<http://127.0.0.1:8000>) → **Impostazioni → Modello AI**, scegli il modello e
+premi **Salva modello**. Vale subito per NOKK e per la pagina web (un solo
+valore nel `config.json` del server); al primo avvio NOKK propone
+`gemma4:e2b-8k` con GPU dedicata o `qwen3.5:2b-8k` senza GPU e lo si può
+cambiare quando vuoi. Il dock usa il modello del server e non ha una chiave
+`model` in `dock.json`.
+
 Il file viene riscritto in JSON leggibile e con tutte le altre chiavi intatte
 (API, timeout, tema: niente va perso). La città cambiata arriva al thread del
 meteo, che riparte dal geocodice senza riavviare il dock.

@@ -38,6 +38,18 @@ breve si liberano da soli e durante un gioco a schermo intero resta attivo solo
 il listener della wake word, con priorità abbassata. Dettagli in
 [`dock-rs/README.md`](dock-rs/README.md).
 
+## Come cambiare il modello di NOKK
+
+Il modello AI si sceglie dalla pagina web di NOKK (<http://127.0.0.1:8000>):
+**Impostazioni → Modello AI**. Lì vedi il modello in uso e l'elenco dei modelli
+del server NOKK (da <https://nokk.dpdns.org/api/models>, oppure da Ollama locale
+se il sito non risponde). Scegli, premi **Salva modello** e la scelta vale
+subito per NOKK e per la pagina web: è una sola impostazione nel `config.json`
+del server, non un valore separato nel dock. Al primo avvio NOKK propone un
+modello adatto al PC (`gemma4:e2b-8k` con GPU dedicata, `qwen3.5:2b-8k` senza),
+che puoi cambiare quando vuoi. Il dock usa il modello del server NOKK e non ha
+un'impostazione sua.
+
 ## Privacy dell'audio
 
 L'audio resta sul PC. Nessun audio viene salvato. Prima di «hey nokk» non
