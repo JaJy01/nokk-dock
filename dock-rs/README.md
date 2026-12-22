@@ -29,6 +29,9 @@ pannello con raggio 22.
 
 - toolchain Rust (`rustc` 1.100, `eframe` 0.37, `ureq` 3.5);
 - Linux con X11 e OpenGL (va bene anche software: `LIBGL_ALWAYS_SOFTWARE=1`);
+- per la voce su Windows: Python 3.10 o successivo, `pip install -r voice/requirements.txt`
+  in `voice/.venv`, circa 0,6 GB di disco per i modelli e nessuna GPU dedicata
+  (vedi [Voce e PC modesti](#voce-e-pc-modesti));
 - comandi di sistema, se ci sono si usano, altrimenti la scheda lo dice:
 
 | Comando | Serve per | Scheda |
@@ -74,6 +77,84 @@ titolo intero, poi la versione ripulita, poi il solo titolo con l'artista
 ancora da verificare. La copertina tonda negli angoli: raggio 14 nel pannello,
 8 nella pillola. I pulsanti indietro/play-pausa/avanti chiamano gli
 stessi controlli, quindi funzionano con Spotify, VLC, i browser e così via.
+
+## Voce e PC modesti
+
+Il dock ascolta in sottofondo la parola di attivazione e trascrive le domande
+con un servizio locale (`voice/voice_server.py`, `127.0.0.1:8010`). Su Windows
+il dock lo avvia da solo se non è già acceso. Per prepararlo una volta sola:
+
+```bash
+cd dock-rs/voice
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+```
+
+Al primo uso il servizio scarica da solo i modelli vocali (circa 0,6 GB in
+tutto, serve internet solo quella volta).
+
+L'audio resta sul PC. Nessun audio viene salvato. Prima di «hey nokk» non
+viene registrato nulla: il microfono ascolta solo in memoria per riconoscere
+la frase di attivazione. Anche la domanda successiva viene trascritta in
+memoria e arriva a NOKK solo come testo. Nelle impostazioni, **Ascolto** spegne
+e riaccende la wake word (spento, il microfono viene rilasciato): il segno del
+microfono nella barra e nell'intestazione del pannello indica che l'ascolto è
+attivo; a schermo intero resta solo un piccolo segno in alto a destra.
+
+Requisiti minimi per la voce: CPU con 4 core e 8 GB di RAM (circa 0,5 GB con
+la wake word e il parlato caricati insieme); nessuna GPU dedicata. Il
+comportamento cambia così:
+
+| | Con GPU CUDA | Senza GPU dedicata |
+| --- | --- | --- |
+| Parola di attivazione («hey nock») | `base` su CPU | `base` su CPU |
+| Parlato (domanda, slang) | large-v3-turbo su GPU | `small` int8 su CPU |
+| Memoria della voce a riposo | nessun modello caricato | nessun modello caricato |
+
+La parola di attivazione usa sempre il modello leggero `base` (circa 0,3–0,4 s
+a caldo; 0,7–1 s se deve prima caricarlo). Il parlato su CPU usa `small` int8
+(circa 1 s a caldo; circa 2 s a freddo compreso il caricamento) con un prompt di
+frasi comuni e nomi («che ore sono», «che tempo fa», «accendi la luce»,
+«Franz», «Vivaldi»…) e hotwords per slang e nomi: così le frasi corte e i nomi
+restano fedeli anche con voce bassa o rumore di fondo. Di base il servizio voce
+non tiene caricato nessun modello e non consuma CPU (~0% medio): wake e parlato
+si caricano solo quando servono.
+
+### Uso lungo, chiamate brevi e gioco
+
+- **Uso diretto lungo** (finestra «Chiedi a NOKK» aperta, compresi i 10 secondi
+  di conversazione continuata, pannello impostazioni del dock aperto o pagina
+  web di NOKK in primo piano): il dock manda `POST /power` con `warm: true` e i
+  modelli vocali e il modello AI restano caricati.
+- **Chiamata breve**: quando la finestra si chiude, o alla fine dei 10 secondi,
+  il permesso viene rilasciato e parlato, wake word e modello AI vengono
+  scaricati subito (Ollama entro circa 2 s).
+- **Gioco a schermo intero**: il dock lo riconosce da solo (finestra in primo
+  piano che copre lo schermo, nessuna configurazione) e manda `game: true`.
+  Resta attivo solo il listener della wake word: il parlato e il modello AI
+  vengono liberati, la priorità di dock, NOKK e servizio voce scende sotto la
+  norma e gli scheduler di NOKK restano in pausa. La wake word funziona lo
+  stesso (0,7–1 s a freddo, 0,3 s a caldo) e il resto si ricarica quando
+  serve. Alla chiusura del gioco tutto torna normale e la wake word si
+  scarica.
+- Senza richieste la wake word si scarica dopo 60 secondi
+  (`NOKK_STT_IDLE_SECONDS`), il parlato dopo 20
+  (`NOKK_STT_SPEECH_IDLE_SECONDS`).
+- Il permesso ha una scadenza (45 s per `warm`, 15 s per `game`, rinnovata dal
+  dock): se un processo si chiude all'improvviso, i modelli si liberano da soli.
+
+Variabili d'ambiente utili (tutte facoltative):
+
+| Variabile | Default | Effetto |
+| --- | --- | --- |
+| `NOKK_STT_MODEL_WAKE` | `base` | modello faster-whisper per la parola di attivazione (`NOKK_STT_MODEL` è il nome storico) |
+| `NOKK_STT_MODEL_SPEECH` | `small` | modello per il parlato quando non c'è CUDA |
+| `NOKK_STT_MODEL_ACCURATE` | vuoto | forza un modello preciso per il parlato (su CPU, int8) |
+| `NOKK_STT_DEVICE` | automatico | `cpu` esclude CUDA, `cuda` lo forza |
+| `NOKK_STT_IDLE_SECONDS` | `60` | secondi di inattività prima di scaricare la wake word (0 = mai) |
+| `NOKK_STT_SPEECH_IDLE_SECONDS` | `20` | secondi di inattività prima di scaricare il parlato (0 = mai) |
+| `NOKK_STT_PORT` | `8010` | porta locale del servizio voce |
+| `NOKK_STT_LANGUAGE` | `it` | lingua della trascrizione |
 
 ## Compilazione e avvio
 
@@ -175,6 +256,9 @@ subito e finisce in `dock.json`.
 | --- | --- |
 | Tema | `theme.preset`: `nokk`, `midnight`, `graphite`, `mint`, `sand` |
 | Accento | `theme.accent`: bianco, blu, ambra, menta, arancio o rosa; «automatico» toglie la chiave e torna al colore del preset |
+| Voce | `voice.sensitivity` (levetta 1–10, 5 = normale) e `voice.mic` (microfono scelto, vuoto = predefinito del sistema); si salvano e si applicano subito a wake word e parlato. «Prova wake word» ascolta «hey nokk» (accetta anche il suono «nock»), mostra il livello del suono e l'esito; «Controlla livello» mostra se il microfono scelto riceve suono. Se il microfono salvato non c'è più si torna al predefinito senza errori |
+| Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
+| Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vale subito, anche a finestra «Chiedi a NOKK» già aperta |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
 | Dimensioni | `theme.radius` e `layout.*`: angoli, larghezza e altezza della pillola e del pannello, margine trasparente |
@@ -182,6 +266,14 @@ subito e finisce in `dock.json`.
 | Versione | versione del crate e commit del binario, «Controlla aggiornamenti» (ultimo commit del ramo), «Ricarica dock.json» ed «Esci» |
 | Schede | l'elenco `widgets`: una scheda spenta sparisce dal rail e dalla pillola, l'ultima non si può spegnere |
 | Città del meteo | `weather.city`; latitudine e longitudine vengono azzerate e ricalcolate |
+
+Il **modello AI** non si sceglie dal dock: apri la pagina web di NOKK
+(<http://127.0.0.1:8000>) → **Impostazioni → Modello AI**, scegli il modello e
+premi **Salva modello**. Vale subito per NOKK e per la pagina web (un solo
+valore nel `config.json` del server); al primo avvio NOKK propone
+`gemma4:e2b-8k` con GPU dedicata o `qwen3.5:2b-8k` senza GPU e lo si può
+cambiare quando vuoi. Il dock usa il modello del server e non ha una chiave
+`model` in `dock.json`.
 
 Il file viene riscritto in JSON leggibile e con tutte le altre chiavi intatte
 (API, timeout, tema: niente va perso). La città cambiata arriva al thread del
@@ -227,7 +319,8 @@ configurazione del dock.
     "base_url": "http://127.0.0.1:8000",
     "api_key": "nokk_…",
     "mode": "",
-    "timeout": 240
+    "timeout": 240,
+    "desktop": "off"
   },
   "weather": {
     "city": "Roma",
@@ -260,10 +353,14 @@ configurazione del dock.
 | `nokk.api_key` | vuoto | header `X-API-Key`; senza chiave la finestra lo dice e non invia |
 | `nokk.mode` | vuoto | modalità passata nel payload (`codice`, `studio`, `analista`) |
 | `nokk.timeout` | `240` | secondi massimi di attesa per l'intera richiesta (30–900) |
+| `nokk.desktop` | `off` | controllo del desktop: `off` (spento, nessuna azione), `ask` (chiede conferma prima di ogni azione nel pannello «Chiedi a NOKK») o `on` (acceso). Si cambia da Impostazioni → Controllo del desktop e vale subito |
 | `weather.city` | `Roma` | città geocodificata da Open-Meteo |
 | `weather.latitude` / `longitude` | vuoti | se presenti saltano la geocodifica |
 | `weather.units` | `metric` | `metric` o `imperial` (°C/°F, km/h/mph) |
 | `weather.refresh_minutes` | `20` | ogni quanto rileggere la previsione (minimo 5) |
+| `voice.enabled` | `true` | ascolto della wake word: spento, «hey nokk» non apre il pannello e il microfono viene rilasciato; riacceso, riparte subito. Si cambia da Impostazioni → Ascolto |
+| `voice.sensitivity` | `5` | sensibilità della wake word da 1 a 10 (5 = normale); più alta = soglia del suono più bassa. Si regola dalla scheda Impostazioni → Voce e vale subito |
+| `voice.mic` | vuoto | nome del microfono scelto (vuoto = predefinito del sistema); se il dispositivo non c'è più si usa il predefinito senza errori |
 | `theme.preset` | `nokk` | `nokk` (nero), `midnight`, `graphite`, `mint`, `sand` (chiaro) |
 | `theme.radius` | `23` | raggio degli angoli della barra e del pannello (8–34) |
 | `theme.background` / `panel` / `border` / `text` / `muted` / `accent` | dal preset | colori `#rrggbb` che sovrascrivono il preset |
@@ -335,7 +432,8 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/ask.rs` | finestra egui: barra della domanda, allegati, cattura, conversazione, footer |
 | `src/capture.rs` | cattura dello schermo con gli strumenti di sistema e riduzione dello scatto |
 | `src/media_windows.rs` | musica su Windows: script PowerShell sui controlli media di sistema (SMTC) |
-| `src/native.rs` | ritocco alla finestra nativa (cornice e ombra) e scorciatoia globale |
+| `src/native.rs` | ritocco alla finestra nativa (cornice e ombra), scorciatoia globale e priorità del processo |
+| `src/power.rs` | risparmio di RAM e CPU: permessi di uso lungo, rilevamento gioco, priorità |
 | `src/api.rs` | lettura di `dock.json`, client HTTP, polling dei job, traduzione errori |
 | `build.rs` | scrive il commit git nel binario, per la versione nelle impostazioni |
 
@@ -345,9 +443,16 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Quarantotto test coprono la parte senza interfaccia: lettura del file di
-configurazione, risposta diretta senza job, polling fino a `complete` con
-`X-API-Key` e cronologia, 401 tradotto, chiave mancante, allegato in base64,
+Settanta test coprono la parte senza interfaccia: indirizzi di `/power` e
+permesso del pannello impostazioni, lettura del file di
+configurazione (compresi microfono e sensibilità della voce, `voice.enabled`,
+`nokk.desktop`, i livelli di soglia, il ritorno al microfono predefinito
+quando quello scelto non c'è e il riconoscimento di «hey nokk» anche come
+«nock»), modalità desktop inviata con ogni domanda, conferma desktop
+segnalata alla finestra e inviata con `POST .../approval`, chiusura a 10
+secondi sospesa mentre si scrive, risposta diretta senza job, polling fino a
+`complete` con `X-API-Key` e cronologia, 401 tradotto, chiave mancante,
+allegato in base64,
 cronologia nell'ordine giusto, default quando il file non c'è, parse di
 `playerctl`, codici meteo con icona ed etichetta, formati di ora e data in
 italiano, metadati incompleti, posizione/durata che diventano progresso e

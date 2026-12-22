@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -14,6 +15,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Stroke, Vec2};
 use serde_json::Value;
 
 use crate::data::{self, Snapshot, WeatherSettings};
+use crate::small::{SmallDensity, SmallPosition, SmallSize, SmallWindowConfig};
 
 const PANEL_RADIUS: u8 = 23;
 /// Misure di partenza, poi sovrascritte da `layout` in `dock.json`.
@@ -28,6 +30,10 @@ const COLLAPSE_AFTER: Duration = Duration::from_millis(450);
 const OPEN_TIME: f32 = 0.22;
 /// Quanto cresce il pannello quando mostra le impostazioni.
 const SETTINGS_EXTRA: f32 = 258.0;
+/// Misura della finestrella che a schermo intero mostra solo il microfono attivo.
+const INDICATOR_SIZE: f32 = 18.0;
+/// Distanza dal bordo dello schermo per quella finestrella.
+const INDICATOR_GAP: f32 = 6.0;
 /// Versione e commit con cui è nato il binario (dal `build.rs`).
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const COMMIT: &str = match option_env!("NOKK_COMMIT") {
@@ -269,6 +275,20 @@ const ACCENTS: [(Option<&str>, Color32, &str); 7] = [
     (Some("#e26a9a"), Color32::from_rgb(0xe2, 0x6a, 0x9a), "rosa"),
 ];
 
+/// Scrive la configurazione su file, creando la cartella se manca.
+fn write_config(path: &std::path::Path, root: &Value) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string_pretty(root) {
+        Ok(mut text) => {
+            text.push('\n');
+            std::fs::write(path, text).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 /// Crea (o sistema) la sezione `key` di un oggetto JSON.
 fn section<'a>(root: &'a mut Value, key: &str) -> &'a mut Value {
     if !root.is_object() {
@@ -307,14 +327,14 @@ fn tabs_from(root: &Value) -> Vec<Tab> {
 // ---------------------------------------------------------------- tema
 
 #[derive(Clone)]
-struct Palette {
-    panel: Color32,
-    soft: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    accent: Color32,
-    on_accent: Color32,
+pub(crate) struct Palette {
+    pub(crate) panel: Color32,
+    pub(crate) soft: Color32,
+    pub(crate) border: Color32,
+    pub(crate) text: Color32,
+    pub(crate) muted: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) on_accent: Color32,
 }
 
 fn hex(value: &str, fallback: Color32) -> Color32 {
@@ -351,7 +371,7 @@ fn prune(color: Color32, toward: Color32, amount: f32) -> Color32 {
 
 impl Palette {
     /// Preset del dock con le eventuali sovrascritture di `theme.*`.
-    fn from_config(root: &Value) -> Self {
+    pub(crate) fn from_config(root: &Value) -> Self {
         let preset = root
             .get("theme")
             .and_then(|theme| theme.get("preset"))
@@ -410,6 +430,58 @@ impl Palette {
     }
 }
 
+// ---------------------------------------------------------------- voce
+
+/// Fondo scala della barra del livello (RMS): 2000 = 100%, la soglia più bassa.
+const VOICE_METER_FULL: f32 = 2000.0;
+
+/// Prova dal vivo nella scheda Impostazioni.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoiceTestKind {
+    Wake,
+    Level,
+}
+
+/// Stato della prova dal vivo, letto dal thread grafico a ogni fotogramma.
+struct VoiceTest {
+    kind: VoiceTestKind,
+    running: bool,
+    level: f32,
+    peak: f32,
+    threshold: f32,
+    status: String,
+    ok: Option<bool>,
+}
+
+fn level_percent(level: f32) -> String {
+    format!("{:.0}%", (level / VOICE_METER_FULL * 100.0).clamp(0.0, 100.0))
+}
+
+/// Barra del livello del microfono con la tacca della soglia della wake word.
+fn voice_meter(ui: &mut egui::Ui, palette: &Palette, level: f32, threshold: f32) {
+    let width = ui.available_width().min(420.0);
+    let (area, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), egui::Sense::hover());
+    let bar = Rect::from_min_size(area.min + Vec2::new(0.0, 2.0), Vec2::new(area.width(), 6.0));
+    let painter = ui.painter();
+    painter.rect_filled(bar, CornerRadius::same(3), palette.soft);
+    let fraction = (level / VOICE_METER_FULL).clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let filled = Rect::from_min_size(
+            bar.min,
+            Vec2::new((bar.width() * fraction).max(2.0), bar.height()),
+        );
+        painter.rect_filled(filled, CornerRadius::same(3), palette.accent);
+    }
+    let tick_x = area.left() + area.width() * (threshold / VOICE_METER_FULL).clamp(0.0, 1.0);
+    painter.line_segment(
+        [
+            egui::pos2(tick_x, area.top()),
+            egui::pos2(tick_x, area.bottom()),
+        ],
+        Stroke::new(1.2, palette.text),
+    );
+}
+
 // ---------------------------------------------------------------- app
 
 pub struct Dock {
@@ -462,6 +534,11 @@ pub struct Dock {
     city: String,
     /// Quando è stato scritto `dock.json` l'ultima volta.
     saved: Option<Instant>,
+    /// Microfoni del PC: si leggono quando si apre la scheda Impostazioni.
+    mics: Vec<String>,
+    mics_loaded: bool,
+    /// Prova dal vivo in corso o appena finita (wake word / livello).
+    voice_test: Option<Arc<Mutex<VoiceTest>>>,
 }
 
 impl Dock {
@@ -527,7 +604,15 @@ impl Dock {
             weather_tx,
             city,
             saved: None,
+            mics: Vec::new(),
+            mics_loaded: false,
+            voice_test: None,
         }
+    }
+
+    /// L'ascolto della wake word è acceso (`voice.enabled`, vero se manca).
+    fn listening_enabled(&self) -> bool {
+        crate::voice::wake_enabled_from(&self.root)
     }
 
     /// Cambia la destinazione dell'animazione: la finestra ci arriva da sola,
@@ -641,7 +726,12 @@ impl Dock {
         // l'animazione non è finita: ridimensionarla a ogni fotogramma è quello
         // che faceva scattare tutto su Windows. Il disegno cresce dentro la
         // finestra, che nei 220 ms in più è solo trasparente.
-        let target = if self.target_open {
+        // A schermo intero con l'ascolto acceso la finestra diventa un segno
+        // minimo in alto a destra, senza barra né pannello.
+        let indicator_only = self.hidden && self.listening_enabled();
+        let target = if indicator_only {
+            Vec2::splat(INDICATOR_SIZE)
+        } else if self.target_open {
             self.open_size_target()
         } else if self.open > 0.0 {
             self.size
@@ -659,7 +749,11 @@ impl Dock {
         // schermo la si porta fuori dallo schermo (non la si nasconde: una
         // finestra invisibile non riceve più fotogrammi e non tornerebbe).
         let y = if self.hidden {
-            -self.size.y - 40.0
+            if indicator_only {
+                INDICATOR_GAP
+            } else {
+                -self.size.y - 40.0
+            }
         } else {
             self.layout.screen_y()
         };
@@ -672,7 +766,11 @@ impl Dock {
             // La finestra resta agganciata dove dicono `layout.anchor` e la
             // spaziatura dal bordo.
             if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
-                let x = self.origin_x(monitor.x, target.x);
+                let x = if indicator_only {
+                    monitor.x - target.x - INDICATOR_GAP
+                } else {
+                    self.origin_x(monitor.x, target.x)
+                };
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
             }
         }
@@ -845,9 +943,12 @@ impl Dock {
                 palette.panel,
             ),
         }
-        // Il testo centrale si accorcia da solo: batteria e ora restano leggibili.
+        // Il testo centrale si accorcia da solo: batteria, ora e microfono
+        // restano leggibili.
         let font = FontId::proportional(13.0);
-        let room = rect.right() - 74.0 - 8.0 - (rect.left() + 42.0);
+        let listening = self.listening_enabled();
+        let room = rect.right() - if listening { 124.0 } else { 74.0 } - 8.0
+            - (rect.left() + 42.0);
         let line = fit_text(painter, &self.compact_line(), &font, room);
         painter.text(
             egui::pos2(rect.left() + 42.0, center_y),
@@ -863,6 +964,15 @@ impl Dock {
             FontId::proportional(11.5),
             palette.muted,
         );
+        // Segno discreto che il microfono è in ascolto.
+        if listening {
+            draw_mic(
+                painter,
+                egui::pos2(rect.right() - 114.0, center_y),
+                11.0,
+                palette.muted,
+            );
+        }
         painter.text(
             egui::pos2(rect.right() - 16.0, center_y),
             Align2::RIGHT_CENTER,
@@ -901,6 +1011,14 @@ impl Dock {
             FontId::proportional(13.5),
             palette.text,
         );
+        if self.listening_enabled() {
+            draw_mic(
+                painter,
+                egui::pos2(header.left() + 136.0, header.center().y),
+                12.0,
+                palette.muted,
+            );
+        }
         painter.text(
             egui::pos2(header.right(), header.center().y),
             Align2::RIGHT_CENTER,
@@ -1428,14 +1546,8 @@ impl Dock {
 
     /// Scrive `dock.json` com'è adesso nel pannello.
     fn save(&mut self) {
-        if let Some(parent) = self.config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut text) = serde_json::to_string_pretty(&self.root) {
-            text.push('\n');
-            if std::fs::write(&self.config_path, text).is_ok() {
-                self.saved = Some(Instant::now());
-            }
+        if write_config(&self.config_path, &self.root) {
+            self.saved = Some(Instant::now());
         }
     }
 
@@ -1518,6 +1630,9 @@ impl Dock {
             root = serde_json::json!({});
         }
         self.root = root;
+        self.mics_loaded = false;
+        self.voice_test = None;
+        crate::voice::notify_settings_changed();
         self.apply_palette(ctx);
         self.layout = Layout::from_config(&self.root);
         self.tabs = tabs_from(&self.root);
@@ -1573,6 +1688,195 @@ impl Dock {
         let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
     }
 
+    /// Vero se una prova dal vivo sta usando il microfono.
+    fn voice_test_running(&self) -> bool {
+        self.voice_test
+            .as_ref()
+            .and_then(|state| state.lock().ok().map(|guard| guard.running))
+            .unwrap_or(false)
+    }
+
+    /// Avvia la prova dal vivo: registra con microfono e sensibilità scelti,
+    /// aggiorna livello ed esito mentre scorre. La wake word resta in pausa.
+    fn start_voice_test(&mut self, ctx: &egui::Context, kind: VoiceTestKind) {
+        if self.voice_test_running() {
+            return;
+        }
+        let api = crate::api::ApiConfig::from_value(&self.root);
+        let voice = crate::voice::VoiceConfig::from_value(&self.root);
+        let phrase = crate::voice::wake_phrase_from(&self.root);
+        let threshold = crate::voice::wake_level(voice.sensitivity);
+        let status = match kind {
+            VoiceTestKind::Wake => {
+                format!("Ti ascolto… di' «{}»", crate::voice::DISPLAY_WAKE_PHRASE)
+            }
+            VoiceTestKind::Level => "Parla pure: misuro il livello del microfono…".to_owned(),
+        };
+        let state = Arc::new(Mutex::new(VoiceTest {
+            kind,
+            running: true,
+            level: 0.0,
+            peak: 0.0,
+            threshold,
+            status,
+            ok: None,
+        }));
+        self.voice_test = Some(state.clone());
+        let pause = crate::voice::ListenPause::start();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _pause = pause;
+            let state_level = state.clone();
+            let repaint_level = repaint.clone();
+            let on_level = move |level: f32| {
+                if let Ok(mut guard) = state_level.lock() {
+                    guard.level = level;
+                    if level > guard.peak {
+                        guard.peak = level;
+                    }
+                }
+                repaint_level.request_repaint();
+            };
+            let finish = |status: String, ok: Option<bool>| {
+                if let Ok(mut guard) = state.lock() {
+                    guard.running = false;
+                    guard.level = guard.peak;
+                    guard.status = status;
+                    guard.ok = ok;
+                }
+                repaint.request_repaint();
+            };
+            match kind {
+                VoiceTestKind::Level => {
+                    match crate::voice::probe_level(&voice.mic, 4.0, &on_level) {
+                        Ok((peak, floor)) => {
+                            let heard = peak >= 80.0 && (peak >= floor * 2.0 || peak - floor >= 60.0);
+                            if !heard {
+                                finish(
+                                    format!(
+                                        "Nessun suono chiaro: il microfono riceve solo rumore di fondo (livello massimo {}, fondo {}). Scegli un altro microfono o avvicinati",
+                                        level_percent(peak),
+                                        level_percent(floor)
+                                    ),
+                                    Some(false),
+                                );
+                            } else if peak < threshold {
+                                finish(
+                                    format!(
+                                        "Il microfono riceve suono (livello massimo {}, fondo {}), ma sotto la soglia della wake word ({}): alza la sensibilità",
+                                        level_percent(peak),
+                                        level_percent(floor),
+                                        level_percent(threshold)
+                                    ),
+                                    Some(true),
+                                );
+                            } else {
+                                finish(
+                                    format!(
+                                        "Il microfono riceve suono (livello massimo {}, fondo {})",
+                                        level_percent(peak),
+                                        level_percent(floor)
+                                    ),
+                                    Some(true),
+                                );
+                            }
+                        }
+                        Err(error) => finish(format!("Controllo non riuscito: {error}"), None),
+                    }
+                }
+                VoiceTestKind::Wake => {
+                    match crate::voice::test_wake(&voice.mic, threshold, 8.0, 8.0, &on_level) {
+                        Ok((wav, peak)) => {
+                            if wav.is_empty() {
+                                finish(
+                                    format!(
+                                        "Non ho sentito la tua voce: livello massimo {}, sotto la soglia {}. Avvicinati al microfono o alza la sensibilità",
+                                        level_percent(peak),
+                                        level_percent(threshold)
+                                    ),
+                                    Some(false),
+                                );
+                            } else {
+                                if let Ok(mut guard) = state.lock() {
+                                    guard.status = "Ti ho sentito: controllo la frase…".to_owned();
+                                }
+                                repaint.request_repaint();
+                                match crate::voice::transcribe_with_mode(&api, &voice, &wav, false) {
+                                    Ok(text) => {
+                                        if crate::voice::wake_match(&text, &phrase).is_some() {
+                                            finish(
+                                                format!(
+                                                    "Sentito! La wake word «{}» funziona",
+                                                    crate::voice::DISPLAY_WAKE_PHRASE
+                                                ),
+                                                Some(true),
+                                            );
+                                        } else if text.trim().is_empty() {
+                                            finish(
+                                                "Ho sentito la voce, ma non ho riconosciuto la wake word. Riprova"
+                                                    .to_owned(),
+                                                Some(false),
+                                            );
+                                        } else {
+                                            finish(
+                                                format!(
+                                                    "Non riconosciuta: ho sentito «{}». Riprova dicendo «{}»",
+                                                    text.trim(),
+                                                    crate::voice::DISPLAY_WAKE_PHRASE
+                                                ),
+                                                Some(false),
+                                            );
+                                        }
+                                    }
+                                    Err(error) => finish(
+                                        format!("Voce sentita, ma la trascrizione non riesce: {error}"),
+                                        None,
+                                    ),
+                                }
+                            }
+                        }
+                        Err(error) => finish(format!("Prova non riuscita: {error}"), None),
+                    }
+                }
+            }
+        });
+    }
+
+    /// Barra del livello e esito della prova dal vivo per il tipo richiesto.
+    fn voice_test_feedback(&self, ui: &mut egui::Ui, palette: &Palette, kind: VoiceTestKind) {
+        let Some(state) = &self.voice_test else {
+            return;
+        };
+        let Ok(test) = state.lock() else {
+            return;
+        };
+        if test.kind != kind {
+            return;
+        }
+        voice_meter(ui, palette, test.level, test.threshold);
+        let text = if test.running {
+            format!(
+                "{} · livello {} · massimo {}.",
+                test.status,
+                level_percent(test.level),
+                level_percent(test.peak)
+            )
+        } else {
+            format!(
+                "{} · livello massimo {} · soglia {}.",
+                test.status,
+                level_percent(test.peak),
+                level_percent(test.threshold)
+            )
+        };
+        let color = if test.ok == Some(true) && !test.running {
+            palette.text
+        } else {
+            palette.muted
+        };
+        ui.label(RichText::new(text).size(9.5).color(color));
+    }
+
     fn page_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = self.palette.clone();
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
@@ -1581,6 +1885,10 @@ impl Dock {
         if !self.autostart_checked {
             self.autostart_checked = true;
             self.autostart = crate::native::autostart_enabled();
+        }
+        if !self.mics_loaded {
+            self.mics = crate::voice::microphones();
+            self.mics_loaded = true;
         }
         egui::ScrollArea::vertical()
             .id_salt("impostazioni")
@@ -1616,6 +1924,233 @@ impl Dock {
                         }
                     }
                 });
+
+                // Voce: sensibilità della wake word, prova dal vivo e microfono.
+                ui.label(RichText::new("Voce").size(10.5).color(palette.muted));
+                let voice_cfg = crate::voice::VoiceConfig::from_value(&self.root);
+                let test_running = self.voice_test_running();
+                ui.label(
+                    RichText::new(format!(
+                        "Frase di attivazione: «{}» (riconosce anche il suono «nock»).",
+                        crate::voice::DISPLAY_WAKE_PHRASE
+                    ))
+                    .size(9.5)
+                    .color(palette.muted),
+                );
+                let mut sensitivity = voice_cfg.sensitivity as f32;
+                let slider = ui.add_enabled(
+                    !test_running,
+                    egui::Slider::new(
+                        &mut sensitivity,
+                        crate::voice::MIN_SENSITIVITY as f32..=crate::voice::MAX_SENSITIVITY as f32,
+                    )
+                    .text("Sensibilità wake word")
+                    .show_value(true)
+                    .fixed_decimals(0),
+                );
+                if slider.changed() {
+                    let value = sensitivity.round().clamp(1.0, 10.0) as u64;
+                    section(&mut self.root, "voice")["sensitivity"] = serde_json::json!(value);
+                }
+                if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                    self.save();
+                    crate::voice::notify_settings_changed();
+                    self.voice_test = None;
+                }
+                ui.label(
+                    RichText::new(
+                        "5 = normale · più alta = sente voci più basse, ma anche più rumore.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                if chip(ui, "Prova wake word", false, &palette) && !test_running {
+                    self.start_voice_test(ctx, VoiceTestKind::Wake);
+                }
+                self.voice_test_feedback(ui, &palette, VoiceTestKind::Wake);
+
+                // Microfono: elenco del PC, salvataggio immediato, ritorno al
+                // predefinito se quello scelto non c'è più.
+                let mics = self.mics.clone();
+                let stored_mic = voice_cfg.mic.trim().to_owned();
+                let mic_missing =
+                    !stored_mic.is_empty() && !crate::voice::mic_in_list(&mics, &stored_mic);
+                let default_selected = stored_mic.is_empty() || mic_missing;
+                let selected_text = if default_selected {
+                    "Predefinito del sistema".to_owned()
+                } else {
+                    stored_mic.clone()
+                };
+                let mut chosen: Option<String> = None;
+                let mut refresh = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Microfono").size(10.0).color(palette.muted));
+                    ui.add_enabled_ui(!test_running, |ui| {
+                        egui::ComboBox::from_id_salt("voce-microfono")
+                            .selected_text(selected_text)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(default_selected, "Predefinito del sistema")
+                                    .clicked()
+                                    && !stored_mic.is_empty()
+                                {
+                                    chosen = Some(String::new());
+                                }
+                                for name in &mics {
+                                    let selected = !default_selected
+                                        && name.eq_ignore_ascii_case(&stored_mic);
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        chosen = Some(name.clone());
+                                    }
+                                }
+                            });
+                    });
+                    if chip(ui, "Aggiorna", false, &palette) {
+                        refresh = true;
+                    }
+                });
+                if refresh {
+                    self.mics = crate::voice::microphones();
+                    self.mics_loaded = true;
+                }
+                if let Some(pick) = chosen {
+                    section(&mut self.root, "voice")["mic"] = Value::String(pick);
+                    self.save();
+                    crate::voice::notify_settings_changed();
+                    self.voice_test = None;
+                }
+                if mic_missing {
+                    ui.label(
+                        RichText::new(format!(
+                            "«{stored_mic}» non c'è più: uso il predefinito del sistema."
+                        ))
+                        .size(9.0)
+                        .color(palette.muted),
+                    );
+                }
+                if chip(ui, "Controlla livello", false, &palette) && !test_running {
+                    self.start_voice_test(ctx, VoiceTestKind::Level);
+                }
+                self.voice_test_feedback(ui, &palette, VoiceTestKind::Level);
+                ui.add_space(2.0);
+
+                // Ascolto: interruttore della wake word (voice.enabled).
+                ui.label(RichText::new("Ascolto").size(10.5).color(palette.muted));
+                let listening = self.listening_enabled();
+                let listening_label = if listening {
+                    "Ascolto: acceso"
+                } else {
+                    "Ascolto: spento"
+                };
+                if chip(ui, listening_label, listening, &palette) {
+                    section(&mut self.root, "voice")["enabled"] =
+                        serde_json::json!(!listening);
+                    self.save();
+                    crate::voice::notify_settings_changed();
+                }
+                ui.label(
+                    RichText::new(
+                        "Se spento, «hey nokk» non apre il pannello e il microfono si libera; riaccendendolo riparte subito. Il segno del microfono nella barra indica che l'ascolto è attivo.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+
+                // Finestra piccola: la wake word apre il riquadro in basso.
+                ui.add_space(2.0);
+                ui.label(RichText::new("Finestra piccola").size(10.5).color(palette.muted));
+                let mut small = SmallWindowConfig::from_root(&self.root);
+                let small_label = if small.enabled {
+                    "Finestra piccola: accesa"
+                } else {
+                    "Finestra piccola: spenta"
+                };
+                if chip(ui, small_label, small.enabled, &palette) {
+                    small.enabled = !small.enabled;
+                    small.write_to(&mut self.root);
+                    self.save();
+                }
+                ui.label(
+                    RichText::new(
+                        "Se accesa, «hey nock» apre la finestra piccola in basso, sopra le altre e senza rubare il clic. La scorciatoia Ctrl+Alt+Spazio apre sempre il pannello grande.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                ui.label(RichText::new("Posizione").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for position in [SmallPosition::Left, SmallPosition::Center, SmallPosition::Right] {
+                        if chip(ui, position.label(), small.position == position, &palette) {
+                            small.position = position;
+                            small.write_to(&mut self.root);
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(RichText::new("Dimensione").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for size in [SmallSize::Small, SmallSize::Medium, SmallSize::Large] {
+                        if chip(ui, size.label(), small.size == size, &palette) {
+                            small.size = size;
+                            small.write_to(&mut self.root);
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(RichText::new("Testo").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for density in [SmallDensity::Compact, SmallDensity::Normal] {
+                        if chip(ui, density.label(), small.density == density, &palette) {
+                            small.density = density;
+                            small.write_to(&mut self.root);
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Salvato in small_window di dock.json; la finestra piccola aperta si aggiorna subito.")
+                        .size(9.0)
+                        .color(palette.muted),
+                );
+
+                // Controllo del desktop: tre modalità salvate in nokk.desktop.
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Controllo del desktop")
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+                let desktop = crate::api::ApiConfig::from_value(&self.root).desktop;
+                ui.horizontal(|ui| {
+                    for (key, name) in [
+                        ("off", "Spento"),
+                        ("ask", "Chiedi prima"),
+                        ("on", "Acceso"),
+                    ] {
+                        if chip(ui, name, desktop == key, &palette) {
+                            section(&mut self.root, "nokk")["desktop"] =
+                                Value::String(key.to_owned());
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(match desktop.as_str() {
+                        "ask" => {
+                            "Chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione sul desktop."
+                        }
+                        "on" => {
+                            "NOKK esegue le azioni sul desktop senza chiedere conferma."
+                        }
+                        _ => {
+                            "NOKK non esegue azioni sul desktop e, se glielo chiedi, risponde che il controllo è spento."
+                        }
+                    })
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                ui.add_space(2.0);
 
                 // Forma e posizione stanno in alto: sono le prime cose da
                 // scegliere, e più in basso finirebbero fuori dal pannello.
@@ -1934,6 +2469,10 @@ impl eframe::App for Dock {
             self.update_rx = None;
         }
 
+        // Il pannello delle impostazioni aperto e' un uso diretto lungo: NOKK
+        // puo' tenere caricati i modelli finche' resta aperto.
+        crate::power::set_settings_open(self.target_open && self.tab == Tab::Settings);
+
         // A schermo intero la barra si ritira, e torna appena si esce. Il
         // pannello aperto resta: l'utente lo sta usando.
         let hidden = self.layout.auto_hide
@@ -1955,9 +2494,13 @@ impl eframe::App for Dock {
         // Apertura al passaggio del mouse, chiusura con un attimo di grazia.
         // Mentre si richiude si guarda solo la pillola: così il puntatore che
         // resta dov'era il pannello non lo riapre a metà animazione.
+        let indicator_only = self.hidden && self.listening_enabled();
         let panel = self.panel_rect(ui.max_rect());
         let watch = if self.target_open {
             panel
+        } else if self.hidden {
+            // A schermo intero la barra non si apre al passaggio del mouse.
+            Rect::NOTHING
         } else {
             let compact = self.layout.compact;
             Rect::from_center_size(
@@ -1981,7 +2524,21 @@ impl eframe::App for Dock {
             }
         }
         self.animate(&ctx);
-        let panel = self.panel_rect(ui.max_rect());
+        // A schermo intero con l'ascolto acceso resta solo il segno minimo del
+        // microfono: leggero, senza barra, senza pannello e senza hover.
+        if indicator_only {
+            let full = ui.max_rect();
+            crate::native::clip_rounded(frame, &ctx, full, full, 4.0, false);
+            if (full.width() - INDICATOR_SIZE).abs() < 2.0
+                && (full.height() - INDICATOR_SIZE).abs() < 2.0
+            {
+                draw_mic_indicator_only(ui.painter(), full, &self.palette);
+            }
+            return;
+        }
+        let full = ui.max_rect();
+        let panel = self.panel_rect(full);
+        crate::native::clip_rounded(frame, &ctx, full, panel, self.radius as f32, self.layout.notch);
 
         // La barra non si trascina: sta dove dicono `layout.anchor` e i margini.
         // Nessun `interact` sul pannello, così un clic resta ai widget e un
@@ -1991,13 +2548,24 @@ impl eframe::App for Dock {
 }
 
 pub fn run(opaque: bool) -> eframe::Result {
-    // Scorciatoia globale: Ctrl+Alt+Spazio apre la finestra delle domande.
+    // Scorciatoia globale: Ctrl+Alt+Spazio apre il pannello vocale.
     crate::native::spawn_quick_ask();
+    // Parola di attivazione (voice.wake_phrase, «Nok»): apre lo stesso pannello.
+    crate::voice::spawn_wake_listener();
     let config_path = std::env::var("NOKK_DOCK_CONFIG")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(crate::api::config_path);
+    // Risparmio: segue schermo intero e impostazioni e avvisa NOKK e voce.
+    let root: Value = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    crate::power::spawn_monitor(
+        crate::api::ApiConfig::from_value(&root),
+        crate::voice::VoiceConfig::from_value(&root),
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(DEFAULT_COMPACT)
@@ -2160,6 +2728,47 @@ fn fit_text(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) 
 }
 
 // ---------------------------------------------------------------- icone
+
+/// Microfono disegnato a mano: capsula, archetto e piedino.
+fn draw_mic(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new((size * 0.14).max(1.1), color);
+    let capsule = Rect::from_center_size(
+        center + Vec2::new(0.0, -size * 0.10),
+        Vec2::new(size * 0.36, size * 0.58),
+    );
+    let corner = (size * 0.18).round().clamp(1.0, 255.0) as u8;
+    painter.rect_filled(capsule, CornerRadius::same(corner), color);
+    let arc_center = center + Vec2::new(0.0, -size * 0.04);
+    let radius = size * 0.34;
+    let mut points = Vec::new();
+    for step in 0..=12 {
+        let t = step as f32 / 12.0;
+        let angle = std::f32::consts::PI * (0.1 + 0.8 * t);
+        points.push(arc_center + Vec2::new(angle.cos() * radius, angle.sin() * radius));
+    }
+    painter.add(egui::Shape::line(points, stroke));
+    let stem_top = arc_center + Vec2::new(0.0, radius);
+    let stem_bottom = center + Vec2::new(0.0, size * 0.44);
+    painter.line_segment([stem_top, stem_bottom], stroke);
+    painter.line_segment(
+        [
+            stem_bottom + Vec2::new(-size * 0.20, 0.0),
+            stem_bottom + Vec2::new(size * 0.20, 0.0),
+        ],
+        stroke,
+    );
+}
+
+/// Segno minimo mostrato a schermo intero: pallino scuro e microfono chiaro.
+fn draw_mic_indicator_only(painter: &egui::Painter, rect: Rect, palette: &Palette) {
+    let center = rect.center();
+    painter.circle_filled(
+        center,
+        8.5,
+        Color32::from_rgba_unmultiplied(8, 8, 10, 165),
+    );
+    draw_mic(painter, center + Vec2::new(0.0, -0.4), 10.0, palette.text);
+}
 
 /// Icone disegnate a mano: nessun file, si adattano al colore del tema.
 fn draw_icon(
@@ -2382,6 +2991,34 @@ mod tests {
         let palette = Palette::from_config(&json!({}));
         assert!(luminance(palette.accent) > 0.9);
         assert!(luminance(palette.on_accent) < 0.3);
+    }
+
+    #[test]
+    fn the_small_window_section_is_saved_with_the_rest_of_the_config() {
+        let mut root = json!({
+            "theme": { "preset": "mint" },
+            "small_window": {
+                "enabled": true,
+                "position": "left",
+                "size": "large",
+                "density": "normal"
+            }
+        });
+        let path = std::env::temp_dir().join(format!(
+            "nokk-dock-config-test-{}.json",
+            std::process::id()
+        ));
+        assert!(write_config(&path, &root));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let small = SmallWindowConfig::from_root(&saved);
+        assert_eq!(small.position, SmallPosition::Left);
+        assert_eq!(small.size, SmallSize::Large);
+        assert_eq!(small.density, SmallDensity::Normal);
+        assert_eq!(saved["theme"]["preset"], json!("mint"));
+        let _ = std::fs::remove_file(&path);
+        // Una sezione non valida non rompe il caricamento.
+        root["small_window"] = json!("rotta");
+        assert_eq!(SmallWindowConfig::from_root(&root), SmallWindowConfig::default());
     }
 
     #[test]
