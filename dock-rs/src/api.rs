@@ -62,6 +62,7 @@ impl ApiConfig {
     }
 
     /// Legge il file di configurazione del dock; i default se non esiste.
+    #[cfg(test)]
     pub fn from_file(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Value>(&text) {

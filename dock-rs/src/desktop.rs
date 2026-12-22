@@ -148,10 +148,13 @@ pub fn gate(mode: DesktopMode, request: Request) -> Gate {
         // «Ferma» deve funzionare sempre, anche a controllo spento.
         return Gate::Run(request);
     }
-    match mode {
-        DesktopMode::Off => Gate::Refused(refused_message()),
-        DesktopMode::Ask => Gate::Confirm(request),
-        DesktopMode::On => Gate::Run(request),
+    if !allowed(mode, Some(true)) {
+        return Gate::Refused(refused_message());
+    }
+    if allowed(mode, None) {
+        Gate::Run(request)
+    } else {
+        Gate::Confirm(request)
     }
 }
 
@@ -281,6 +284,32 @@ fn strip_prefix_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// Toglie un articolo italiano davanti al nome di un'app («il blocco note»).
+/// Toglie solo una parola intera: «lampada» resta «lampada».
+fn strip_article(text: &str) -> &str {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for article in ["il", "lo", "la", "i", "gli", "le", "un", "uno", "una"] {
+        if let Some(rest) = lower.strip_prefix(article) {
+            if rest.starts_with(char::is_whitespace) {
+                let stripped = trimmed[article.len()..].trim_start();
+                if !stripped.is_empty() {
+                    return stripped;
+                }
+            }
+        }
+    }
+    for article in ["l'", "l\u{2019}"] {
+        if lower.starts_with(article) {
+            let stripped = trimmed[article.len()..].trim_start();
+            if !stripped.is_empty() {
+                return stripped;
+            }
+        }
+    }
+    trimmed
 }
 
 fn numbers(text: &str) -> Vec<i32> {
@@ -498,11 +527,12 @@ pub fn parse(input: &str) -> Option<Request> {
                     summary: format!("Aprire il sito {url}"),
                 });
             }
+            let name = strip_article(target);
             return Some(Request {
                 action: Action::OpenApp {
-                    name: target.to_owned(),
+                    name: name.to_owned(),
                 },
-                summary: format!("Aprire l'app «{target}»"),
+                summary: format!("Aprire l'app «{name}»"),
             });
         }
     }
@@ -800,7 +830,7 @@ mod win {
 
     use super::{
         base_name, display_name, drop_preview_lines, name_score, pause, stop_requested,
-        stopped_message, Action, OcrLine,
+        stopped_message, strip_article, Action, OcrLine,
     };
     use std::path::Path;
 
@@ -1179,7 +1209,7 @@ mod win {
     // ------------------------------------------------------------ app e finestre
 
     fn open_app(name: &str) -> Result<String, String> {
-        let raw = name.trim();
+        let raw = strip_article(name);
         if raw.is_empty() {
             return Err("Indica quale app aprire.".to_owned());
         }
@@ -1686,14 +1716,36 @@ mod tests {
     use super::*;
 
     fn temp_config(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "nokk-desktop-{name}-{}-{}.json",
+        // Una cartella per test: log e arresto non si mescolano fra test in parallelo.
+        let dir = std::env::temp_dir().join(format!(
+            "nokk-desktop-{name}-{}-{}",
             std::process::id(),
             now_nanos()
         ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("dock.json");
         let _ = std::fs::remove_file(log_path(&path));
         let _ = std::fs::remove_file(stop_path(&path));
         path
+    }
+
+    #[test]
+    fn articles_are_removed_only_before_a_whole_word() {
+        assert_eq!(strip_article("il blocco note"), "blocco note");
+        assert_eq!(strip_article("lo notepad"), "notepad");
+        assert_eq!(strip_article("la calcolatrice"), "calcolatrice");
+        assert_eq!(strip_article("l'esplora file"), "esplora file");
+        assert_eq!(strip_article("l\u{2019}esplora file"), "esplora file");
+        assert_eq!(strip_article("i impostazioni"), "impostazioni");
+        assert_eq!(strip_article("gli strumenti"), "strumenti");
+        assert_eq!(strip_article("le impostazioni"), "impostazioni");
+        assert_eq!(strip_article("un blocco note"), "blocco note");
+        assert_eq!(strip_article("una calcolatrice"), "calcolatrice");
+        assert_eq!(strip_article("uno notepad"), "notepad");
+        assert_eq!(strip_article("blocco note"), "blocco note");
+        assert_eq!(strip_article("lampada"), "lampada");
+        assert_eq!(strip_article("limone"), "limone");
+        assert_eq!(strip_article("il"), "il");
     }
 
     #[test]
@@ -1821,6 +1873,30 @@ mod tests {
         assert_eq!(
             parse("apri blocco note").unwrap().action,
             Action::OpenApp { name: "blocco note".to_owned() }
+        );
+        assert_eq!(
+            parse("apri il blocco note").unwrap().action,
+            Action::OpenApp { name: "blocco note".to_owned() }
+        );
+        assert_eq!(
+            parse("apri la calcolatrice").unwrap().action,
+            Action::OpenApp { name: "calcolatrice".to_owned() }
+        );
+        assert_eq!(
+            parse("apri l'esplora file").unwrap().action,
+            Action::OpenApp { name: "esplora file".to_owned() }
+        );
+        assert_eq!(
+            parse("apri il notepad").unwrap().action,
+            Action::OpenApp { name: "notepad".to_owned() }
+        );
+        assert_eq!(
+            parse("lancia il blocco note").unwrap().action,
+            Action::OpenApp { name: "blocco note".to_owned() }
+        );
+        assert_eq!(
+            parse("avvia la calcolatrice").unwrap().action,
+            Action::OpenApp { name: "calcolatrice".to_owned() }
         );
         assert_eq!(
             parse("apri il sito example.com").unwrap().action,
