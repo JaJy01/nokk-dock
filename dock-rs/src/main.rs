@@ -3,6 +3,7 @@
 //!     dock-rs                     barra compatta, si apre al passaggio del mouse
 //!     dock-rs --ask-window        finestra di richiesta
 //!     dock-rs --ask-window --voice  pannello vocale (registra e chiede a voce)
+//!     dock-rs --small-window      finestra piccola in basso (wake word)
 //!     dock-rs --opaque            senza trasparenza (server senza compositor)
 //!
 //! La configurazione è `dock.json` (XDG su Linux, APPDATA su Windows).
@@ -18,6 +19,7 @@ mod data;
 mod dock;
 mod native;
 mod power;
+mod small;
 mod voice;
 
 /// Su Windows i controlli media passano da PowerShell e WinRT.
@@ -26,7 +28,7 @@ mod media_windows;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--ask-window") {
+    if args.iter().any(|arg| arg == "--small-window" || arg == "--ask-window") {
         return ask::run();
     }
     dock::run(args.iter().any(|arg| arg == "--opaque"))

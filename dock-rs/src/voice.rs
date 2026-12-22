@@ -987,23 +987,42 @@ pub fn wake_match(text: &str, phrase: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- ascolto continuo
 
-/// Apre il pannello vocale (o la domanda, se è già stata detta).
+/// Argomenti della finestra aperta dalla wake word: piccola se è accesa,
+/// altrimenti il vecchio pannello grande.
+fn panel_args(small: bool, question: Option<&str>) -> Vec<String> {
+    let mut args = vec![if small { "--small-window" } else { "--ask-window" }.to_owned()];
+    match question.map(str::trim).filter(|rest| !rest.is_empty()) {
+        Some(rest) => {
+            // Dopo la risposta la finestra resta in ascolto per un eventuale
+            // seguito e si chiude da sola dopo 10 secondi di silenzio.
+            args.push("--question".to_owned());
+            args.push(rest.to_owned());
+            args.push("--ask".to_owned());
+            args.push("--conversation".to_owned());
+        }
+        None => args.push("--voice".to_owned()),
+    }
+    args
+}
+
+/// Apre la finestra vocale (piccola o grande) con la domanda, se è già
+/// stata detta.
 fn launch_panel(question: Option<&str>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let config_path = std::env::var("NOKK_DOCK_CONFIG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::api::config_path);
+    let root = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let small = crate::small::SmallWindowConfig::from_root(&root).enabled;
     let mut command = std::process::Command::new(exe);
-    command.arg("--ask-window");
-    match question.map(str::trim).filter(|rest| !rest.is_empty()) {
-        Some(rest) => {
-            // Dopo la risposta il pannello resta in ascolto per un eventuale
-            // seguito e si chiude da solo dopo 10 secondi di silenzio.
-            command.arg("--question").arg(rest).arg("--ask").arg("--conversation");
-        }
-        None => {
-            command.arg("--voice");
-        }
-    }
+    command.args(panel_args(small, question));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1149,6 +1168,24 @@ mod tests {
         assert_eq!(wake_match("E niente, ho sbagliato", "hey knock"), None);
         assert_eq!(wake_match("Mio nipote gioca", "hey knock"), None);
         assert_eq!(wake_match("Hey, cosa fai?", "hey knock"), None);
+    }
+
+    #[test]
+    fn the_wake_word_opens_the_small_window_unless_it_is_off() {
+        let small = panel_args(true, None);
+        assert_eq!(small[0], "--small-window");
+        assert!(small.iter().any(|arg| arg == "--voice"));
+        let small_question = panel_args(true, Some("che ore sono"));
+        assert_eq!(small_question[0], "--small-window");
+        assert!(small_question.iter().any(|arg| arg == "--ask"));
+        assert!(small_question.iter().any(|arg| arg == "--conversation"));
+        assert!(small_question.iter().any(|arg| arg == "--question"));
+        // Se la finestra piccola è spenta resta il vecchio pannello grande.
+        let big = panel_args(false, None);
+        assert_eq!(big[0], "--ask-window");
+        assert!(!big.iter().any(|arg| arg == "--small-window"));
+        let root = json!({ "small_window": { "enabled": false } });
+        assert!(!crate::small::SmallWindowConfig::from_root(&root).enabled);
     }
 
     #[test]

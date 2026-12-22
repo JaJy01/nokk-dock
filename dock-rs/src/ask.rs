@@ -16,6 +16,10 @@ use crate::api::{ApiConfig, AskEvent, ImageData};
 
 /// Silenzio massimo, dopo una risposta, prima di chiudere la conversazione.
 const CONVERSATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Margine trasparente attorno al pannello della finestra piccola.
+const SMALL_MARGIN: f32 = 6.0;
+/// Distanza della finestra piccola dal bordo dello schermo (in punti).
+const SMALL_GAP: f32 = 14.0;
 
 /// Secondi che mancano a `deadline`, arrotondati per eccesso (per il countdown).
 fn remaining_secs(deadline: Instant) -> u64 {
@@ -26,6 +30,7 @@ fn remaining_secs(deadline: Instant) -> u64 {
 // ---------------------------------------------------------------- palette
 
 /// Gli stessi colori del preset «nokk»: nero pieno, bianco, un solo accento.
+#[derive(Clone)]
 struct Palette {
     panel: Color32,
     soft: Color32,
@@ -51,6 +56,33 @@ impl Palette {
             accent: Color32::from_rgb(0xff, 0xff, 0xff),
             accent_hover: Color32::from_rgb(0xe4, 0xe4, 0xe9),
             on_accent: Color32::from_rgb(0x08, 0x08, 0x0a),
+            danger: Color32::from_rgb(0xff, 0x6b, 0x81),
+        }
+    }
+
+    /// Stessi colori del tema scelto nel dock (`theme` in `dock.json`).
+    fn from_dock(root: &serde_json::Value) -> Self {
+        let dock = crate::dock::Palette::from_config(root);
+        let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
+            let channel = |x: u8, y: u8| {
+                (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8
+            };
+            Color32::from_rgb(
+                channel(a.r(), b.r()),
+                channel(a.g(), b.g()),
+                channel(a.b(), b.b()),
+            )
+        };
+        Self {
+            panel: dock.panel,
+            soft: dock.soft,
+            soft_hover: mix(dock.soft, dock.accent, 0.10),
+            border: dock.border,
+            text: dock.text,
+            muted: dock.muted,
+            accent: dock.accent,
+            accent_hover: mix(dock.accent, dock.panel, 0.12),
+            on_accent: dock.on_accent,
             danger: Color32::from_rgb(0xff, 0x6b, 0x81),
         }
     }
@@ -102,6 +134,14 @@ struct AskApp {
     approval_result: Option<Receiver<(bool, Result<(), String>)>>,
     /// File di configurazione: a ogni invio si rilegge la modalità desktop.
     config_path: std::path::PathBuf,
+    /// Finestra piccola in basso (wake word): niente pannello grande.
+    small: bool,
+    /// Sezione `small_window` di `dock.json`, riletta mentre è aperta.
+    small_cfg: crate::small::SmallWindowConfig,
+    /// Ultimo controllo di `dock.json`.
+    small_checked: Instant,
+    /// Ultimo `theme` applicato alla finestra piccola.
+    small_theme: serde_json::Value,
     /// Permesso di uso diretto lungo: finche' la finestra e' aperta NOKK e il
     /// servizio voce tengono caricati i modelli; alla chiusura li liberano.
     _warm: crate::power::WarmLease,
@@ -152,6 +192,7 @@ struct Args {
     capture: bool,
     voice: bool,
     conversation: bool,
+    small: bool,
 }
 
 impl Args {
@@ -172,6 +213,7 @@ impl Args {
             capture: false,
             voice: false,
             conversation: false,
+            small: false,
         };
         let mut items = items.into_iter();
         while let Some(flag) = items.next() {
@@ -192,6 +234,7 @@ impl Args {
                 // Conversazione continuata: usata quando la domanda arriva
                 // dalla voce con la parola di attivazione.
                 "--conversation" => args.conversation = true,
+                "--small-window" => args.small = true,
                 "--opaque" => args.opaque = true,
                 _ => {}
             }
@@ -220,18 +263,29 @@ fn load_texture(ctx: &egui::Context, path: &str) -> Option<(egui::TextureHandle,
 
 impl AskApp {
     fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
-        cc.egui_ctx.all_styles_mut(|style| {
-            style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-            style.spacing.button_padding = Vec2::new(10.0, 6.0);
-            style.visuals.override_text_color = Some(Color32::from_rgb(0xf5, 0xf5, 0xf7));
-            style.visuals.selection.bg_fill = Color32::from_rgb(0x2a, 0x2a, 0x30);
-            style.visuals.panel_fill = Color32::TRANSPARENT;
-        });
-
         let root = std::fs::read_to_string(&args.config)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .unwrap_or(serde_json::Value::Null);
+        let small = args.small;
+        let small_cfg = crate::small::SmallWindowConfig::from_root(&root);
+        let palette = if small {
+            Palette::from_dock(&root)
+        } else {
+            Palette::nokk()
+        };
+        let text = palette.text;
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+            style.spacing.button_padding = Vec2::new(10.0, 6.0);
+            style.visuals.override_text_color = Some(if small {
+                text
+            } else {
+                Color32::from_rgb(0xf5, 0xf5, 0xf7)
+            });
+            style.visuals.selection.bg_fill = Color32::from_rgb(0x2a, 0x2a, 0x30);
+            style.visuals.panel_fill = Color32::TRANSPARENT;
+        });
         let api = ApiConfig::from_value(&root);
         let voice_cfg = crate::voice::VoiceConfig::from_value(&root);
         let (attachment, image) = match args.image.as_deref() {
@@ -270,7 +324,7 @@ impl AskApp {
         let capture_auto = args.capture && attachment.is_none();
         let warm = crate::power::WarmLease::start(&api, &voice_cfg, "conversation");
         Self {
-            palette: Palette::nokk(),
+            palette,
             api,
             voice_cfg,
             question: args.question,
@@ -299,6 +353,10 @@ impl AskApp {
             approval: None,
             approval_result: None,
             config_path: args.config.clone(),
+            small,
+            small_cfg,
+            small_checked: Instant::now(),
+            small_theme: root.get("theme").cloned().unwrap_or(serde_json::Value::Null),
             _warm: warm,
         }
     }
@@ -747,6 +805,9 @@ fn texture_from_rgba(
 
 pub fn run() -> eframe::Result {
     let args = Args::parse();
+    if args.small {
+        return run_small(args);
+    }
     let opaque = args.opaque;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -766,6 +827,36 @@ pub fn run() -> eframe::Result {
     )
 }
 
+/// Finestra piccola in basso: senza cornice, sempre sopra, non prende il
+/// fuoco all'apertura e non lo toglie agli altri programmi.
+fn run_small(args: Args) -> eframe::Result {
+    let root = std::fs::read_to_string(&args.config)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let cfg = crate::small::SmallWindowConfig::from_root(&root);
+    let size = cfg.size.dimensions();
+    let start = crate::native::small_initial_position(cfg.position, size, SMALL_GAP);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([size.x, size.y])
+            .with_decorations(false)
+            .with_transparent(!args.opaque)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_active(false)
+            .with_position(egui::pos2(start[0], start[1])),
+        centered: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "NOKK",
+        options,
+        Box::new(move |cc| Ok(Box::new(AskApp::new(cc, args)))),
+    )
+}
+
 // ---------------------------------------------------------------- interfaccia
 
 impl eframe::App for AskApp {
@@ -777,6 +868,14 @@ impl eframe::App for AskApp {
         let ctx = ui.ctx().clone();
         // Anche questa finestra sta senza cornice né ombra di sistema.
         crate::native::quiet_frame(frame);
+        if self.small {
+            self.refresh_small(&ctx);
+            crate::native::small_window(
+                frame,
+                self.small_cfg.position,
+                SMALL_GAP * ctx.pixels_per_point(),
+            );
+        }
         self.pump();
         self.pump_capture(&ctx);
         self.pump_voice(&ctx);
@@ -798,9 +897,17 @@ impl eframe::App for AskApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if self.small {
+            let outer = ui.max_rect();
+            let panel = outer.shrink(SMALL_MARGIN);
+            crate::native::clip_rounded(frame, &ctx, outer, panel, 18.0, false);
+            self.small_ui(ui, &ctx);
+            return;
+        }
 
         let outer = ui.max_rect();
         let panel = outer.shrink(8.0);
+        crate::native::clip_rounded(frame, &ctx, outer, panel, 22.0, false);
         ui.painter()
             .rect_filled(panel, CornerRadius::same(22), self.palette.panel);
         ui.painter().rect_stroke(
@@ -1210,14 +1317,216 @@ impl AskApp {
             "Copia risposta"
         };
         if pill(ui, chip, label, false, &self.palette).clicked() {
-            let text = self.answer_text();
-            if text.is_empty() {
-                self.status = "Nessuna risposta da copiare.".to_owned();
-            } else {
-                ui.ctx().copy_text(text);
-                self.copied = true;
-                self.status = "Risposta copiata negli appunti.".to_owned();
+            let ctx = ui.ctx().clone();
+            self.copy_answer(&ctx);
+        }
+    }
+
+    /// Copia l'ultima risposta negli appunti. Su Windows si usa l'API di
+    /// sistema, che funziona anche senza fuoco (finestra piccola).
+    fn copy_answer(&mut self, ctx: &egui::Context) {
+        let text = self.answer_text();
+        if text.is_empty() {
+            self.status = "Nessuna risposta da copiare.".to_owned();
+            return;
+        }
+        if !crate::native::set_clipboard_text(&text) {
+            ctx.copy_text(text);
+        }
+        self.copied = true;
+        self.status = "Risposta copiata negli appunti.".to_owned();
+    }
+}
+
+impl AskApp {
+    /// Rilegge `small_window` e `theme` da `dock.json`: posizione, misura,
+    /// testo e colori cambiano anche mentre la finestra è aperta.
+    fn refresh_small(&mut self, ctx: &egui::Context) {
+        let wait = Duration::from_millis(250);
+        if self.small_checked.elapsed() < wait {
+            ctx.request_repaint_after(wait.saturating_sub(self.small_checked.elapsed()));
+            return;
+        }
+        self.small_checked = Instant::now();
+        let root = std::fs::read_to_string(&self.config_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let cfg = crate::small::SmallWindowConfig::from_root(&root);
+        if !cfg.enabled {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if cfg.size != self.small_cfg.size {
+            let size = cfg.size.dimensions();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        let theme = root
+            .get("theme")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if theme != self.small_theme {
+            self.small_theme = theme;
+            self.palette = Palette::from_dock(&root);
+            let text = self.palette.text;
+            ctx.all_styles_mut(|style| style.visuals.override_text_color = Some(text));
+        }
+        self.small_cfg = cfg;
+        ctx.request_repaint_after(wait);
+    }
+
+    /// Pannello compatto: testo breve, pulsanti Chiudi e Copia, conferma del
+    /// desktop. Nessun elenco lungo e nessun trascinamento.
+    fn small_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = self.palette.clone();
+        let panel = ui.max_rect().shrink(SMALL_MARGIN);
+        let radius = CornerRadius::same(18);
+        ui.painter().rect_filled(panel, radius, palette.panel);
+        ui.painter().rect_stroke(
+            panel,
+            radius,
+            Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let inner = panel.shrink2(Vec2::new(16.0, 12.0));
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        content.set_clip_rect(inner);
+
+        let top = inner.top();
+        content.painter().text(
+            egui::pos2(inner.left(), top + 12.0),
+            Align2::LEFT_CENTER,
+            "NOKK",
+            FontId::proportional(11.0),
+            palette.muted,
+        );
+        let close_rect = Rect::from_min_size(egui::pos2(inner.right() - 60.0, top), Vec2::new(60.0, 24.0));
+        let copy_rect = Rect::from_min_size(
+            egui::pos2(close_rect.left() - 6.0 - 60.0, top),
+            Vec2::new(60.0, 24.0),
+        );
+        let mut close = false;
+        let mut copy = false;
+        if pill(&mut content, close_rect, "Chiudi", false, &palette).clicked() {
+            close = true;
+        }
+        let copy_label = if self.copied { "Copiato" } else { "Copia" };
+        if pill(&mut content, copy_rect, copy_label, false, &palette).clicked() {
+            copy = true;
+        }
+
+        let body_rect = Rect::from_min_max(
+            egui::pos2(inner.left(), top + 32.0),
+            egui::pos2(inner.right(), inner.bottom() - 18.0),
+        );
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body.set_clip_rect(body_rect);
+        body.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+        let density = self.small_cfg.density;
+        let mut approval_choice: Option<bool> = None;
+        if let Some(approval) = &self.approval {
+            body.label(
+                RichText::new("CONFERMA DESKTOP")
+                    .size(9.5)
+                    .color(palette.muted)
+                    .strong(),
+            );
+            body.label(
+                RichText::new(crate::small::compact_text(&approval.summary, 160))
+                    .size(12.0)
+                    .color(palette.text),
+            );
+            match &approval.state {
+                ApprovalState::Waiting | ApprovalState::Failed(_) => {
+                    body.horizontal(|ui| {
+                        let (yes, _) = ui.allocate_exact_size(Vec2::new(54.0, 24.0), egui::Sense::hover());
+                        if pill(ui, yes, "Sì", true, &palette).clicked() {
+                            approval_choice = Some(true);
+                        }
+                        let (no, _) = ui.allocate_exact_size(Vec2::new(54.0, 24.0), egui::Sense::hover());
+                        if pill(ui, no, "No", false, &palette).clicked() {
+                            approval_choice = Some(false);
+                        }
+                        if let ApprovalState::Failed(message) = &approval.state {
+                            ui.label(
+                                RichText::new(crate::small::compact_text(message, 70))
+                                    .size(10.0)
+                                    .color(palette.danger),
+                            );
+                        }
+                    });
+                }
+                ApprovalState::Sending => {
+                    body.label(RichText::new("Invio…").size(11.0).color(palette.muted));
+                }
+                ApprovalState::Done(true) => {
+                    body.label(RichText::new("Fatto.").size(11.0).color(palette.muted));
+                }
+                ApprovalState::Done(false) => {
+                    body.label(RichText::new("Rifiutato.").size(11.0).color(palette.muted));
+                }
             }
+        } else if let Some(pending) = &self.pending {
+            if density == crate::small::SmallDensity::Normal {
+                let question = crate::small::compact_text(pending, self.small_cfg.question_limit());
+                if !question.is_empty() {
+                    body.label(RichText::new(format!("Tu: {question}")).size(11.5).color(palette.muted));
+                }
+            }
+            match &self.streaming {
+                Some(text) => {
+                    let answer = crate::small::compact_text(text, self.small_cfg.answer_limit());
+                    body.label(RichText::new(answer).size(13.0).color(palette.text));
+                }
+                None => {
+                    body.label(RichText::new("Sta pensando…").size(12.0).color(palette.muted));
+                }
+            }
+        } else if let Some(exchange) = self.conversation.last() {
+            if density == crate::small::SmallDensity::Normal {
+                let question = crate::small::compact_text(&exchange.question, self.small_cfg.question_limit());
+                if !question.is_empty() {
+                    body.label(RichText::new(format!("Tu: {question}")).size(11.5).color(palette.muted));
+                }
+            }
+            let answer = crate::small::compact_text(&exchange.answer, self.small_cfg.answer_limit());
+            let color = if exchange.error {
+                palette.danger
+            } else {
+                palette.text
+            };
+            body.label(RichText::new(answer).size(13.5).color(color));
+        } else {
+            let status = crate::small::compact_text(&self.status, self.small_cfg.answer_limit());
+            body.label(RichText::new(status).size(12.0).color(palette.muted));
+        }
+
+        let status = crate::small::compact_text(&self.status, 72);
+        content.painter().text(
+            egui::pos2(inner.left(), inner.bottom() - 6.0),
+            Align2::LEFT_CENTER,
+            status,
+            FontId::proportional(10.0),
+            palette.muted,
+        );
+
+        if let Some(choice) = approval_choice {
+            self.respond_approval(ctx, choice);
+        }
+        if copy {
+            self.copy_answer(ctx);
+        }
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
@@ -1293,6 +1602,37 @@ mod tests {
         let parsed = args(&["--ask-window", "--voice"]);
         assert!(parsed.voice);
         assert!(parsed.conversation);
+        assert!(!parsed.small);
+    }
+
+    #[test]
+    fn the_small_window_flag_keeps_the_voice_conversation() {
+        let parsed = args(&["--small-window", "--voice"]);
+        assert!(parsed.small);
+        assert!(parsed.voice);
+        assert!(parsed.conversation);
+        let asked = args(&[
+            "--small-window",
+            "--question",
+            "che ore sono",
+            "--ask",
+            "--conversation",
+        ]);
+        assert!(asked.small);
+        assert!(asked.ask_now);
+        assert!(asked.conversation);
+        assert_eq!(asked.question, "che ore sono");
+    }
+
+    #[test]
+    fn the_small_window_uses_the_dock_theme_colors() {
+        let dark = Palette::from_dock(&serde_json::json!({}));
+        let sand = Palette::from_dock(&serde_json::json!({ "theme": { "preset": "sand" } }));
+        // Tema chiaro: pannello chiaro e testo scuro.
+        assert!(sand.panel.r() > 200);
+        assert!(sand.text.r() < 80);
+        assert!(dark.panel.r() < 40);
+        assert!(dark.text.r() > 200);
     }
 
     #[test]

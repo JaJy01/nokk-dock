@@ -15,6 +15,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Stroke, Vec2};
 use serde_json::Value;
 
 use crate::data::{self, Snapshot, WeatherSettings};
+use crate::small::{SmallDensity, SmallPosition, SmallSize, SmallWindowConfig};
 
 const PANEL_RADIUS: u8 = 23;
 /// Misure di partenza, poi sovrascritte da `layout` in `dock.json`.
@@ -274,6 +275,20 @@ const ACCENTS: [(Option<&str>, Color32, &str); 7] = [
     (Some("#e26a9a"), Color32::from_rgb(0xe2, 0x6a, 0x9a), "rosa"),
 ];
 
+/// Scrive la configurazione su file, creando la cartella se manca.
+fn write_config(path: &std::path::Path, root: &Value) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string_pretty(root) {
+        Ok(mut text) => {
+            text.push('\n');
+            std::fs::write(path, text).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 /// Crea (o sistema) la sezione `key` di un oggetto JSON.
 fn section<'a>(root: &'a mut Value, key: &str) -> &'a mut Value {
     if !root.is_object() {
@@ -312,14 +327,14 @@ fn tabs_from(root: &Value) -> Vec<Tab> {
 // ---------------------------------------------------------------- tema
 
 #[derive(Clone)]
-struct Palette {
-    panel: Color32,
-    soft: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    accent: Color32,
-    on_accent: Color32,
+pub(crate) struct Palette {
+    pub(crate) panel: Color32,
+    pub(crate) soft: Color32,
+    pub(crate) border: Color32,
+    pub(crate) text: Color32,
+    pub(crate) muted: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) on_accent: Color32,
 }
 
 fn hex(value: &str, fallback: Color32) -> Color32 {
@@ -356,7 +371,7 @@ fn prune(color: Color32, toward: Color32, amount: f32) -> Color32 {
 
 impl Palette {
     /// Preset del dock con le eventuali sovrascritture di `theme.*`.
-    fn from_config(root: &Value) -> Self {
+    pub(crate) fn from_config(root: &Value) -> Self {
         let preset = root
             .get("theme")
             .and_then(|theme| theme.get("preset"))
@@ -1531,14 +1546,8 @@ impl Dock {
 
     /// Scrive `dock.json` com'è adesso nel pannello.
     fn save(&mut self) {
-        if let Some(parent) = self.config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut text) = serde_json::to_string_pretty(&self.root) {
-            text.push('\n');
-            if std::fs::write(&self.config_path, text).is_ok() {
-                self.saved = Some(Instant::now());
-            }
+        if write_config(&self.config_path, &self.root) {
+            self.saved = Some(Instant::now());
         }
     }
 
@@ -2048,6 +2057,63 @@ impl Dock {
                     .color(palette.muted),
                 );
 
+                // Finestra piccola: la wake word apre il riquadro in basso.
+                ui.add_space(2.0);
+                ui.label(RichText::new("Finestra piccola").size(10.5).color(palette.muted));
+                let mut small = SmallWindowConfig::from_root(&self.root);
+                let small_label = if small.enabled {
+                    "Finestra piccola: accesa"
+                } else {
+                    "Finestra piccola: spenta"
+                };
+                if chip(ui, small_label, small.enabled, &palette) {
+                    small.enabled = !small.enabled;
+                    small.write_to(&mut self.root);
+                    self.save();
+                }
+                ui.label(
+                    RichText::new(
+                        "Se accesa, «hey nock» apre la finestra piccola in basso, sopra le altre e senza rubare il clic. La scorciatoia Ctrl+Alt+Spazio apre sempre il pannello grande.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                ui.label(RichText::new("Posizione").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for position in [SmallPosition::Left, SmallPosition::Center, SmallPosition::Right] {
+                        if chip(ui, position.label(), small.position == position, &palette) {
+                            small.position = position;
+                            small.write_to(&mut self.root);
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(RichText::new("Dimensione").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for size in [SmallSize::Small, SmallSize::Medium, SmallSize::Large] {
+                        if chip(ui, size.label(), small.size == size, &palette) {
+                            small.size = size;
+                            small.write_to(&mut self.root);
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(RichText::new("Testo").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    for density in [SmallDensity::Compact, SmallDensity::Normal] {
+                        if chip(ui, density.label(), small.density == density, &palette) {
+                            small.density = density;
+                            small.write_to(&mut self.root);
+                            self.save();
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Salvato in small_window di dock.json; la finestra piccola aperta si aggiorna subito.")
+                        .size(9.0)
+                        .color(palette.muted),
+                );
+
                 // Controllo del desktop: tre modalità salvate in nokk.desktop.
                 ui.add_space(2.0);
                 ui.label(
@@ -2462,6 +2528,7 @@ impl eframe::App for Dock {
         // microfono: leggero, senza barra, senza pannello e senza hover.
         if indicator_only {
             let full = ui.max_rect();
+            crate::native::clip_rounded(frame, &ctx, full, full, 4.0, false);
             if (full.width() - INDICATOR_SIZE).abs() < 2.0
                 && (full.height() - INDICATOR_SIZE).abs() < 2.0
             {
@@ -2469,7 +2536,9 @@ impl eframe::App for Dock {
             }
             return;
         }
-        let panel = self.panel_rect(ui.max_rect());
+        let full = ui.max_rect();
+        let panel = self.panel_rect(full);
+        crate::native::clip_rounded(frame, &ctx, full, panel, self.radius as f32, self.layout.notch);
 
         // La barra non si trascina: sta dove dicono `layout.anchor` e i margini.
         // Nessun `interact` sul pannello, così un clic resta ai widget e un
@@ -2922,6 +2991,34 @@ mod tests {
         let palette = Palette::from_config(&json!({}));
         assert!(luminance(palette.accent) > 0.9);
         assert!(luminance(palette.on_accent) < 0.3);
+    }
+
+    #[test]
+    fn the_small_window_section_is_saved_with_the_rest_of_the_config() {
+        let mut root = json!({
+            "theme": { "preset": "mint" },
+            "small_window": {
+                "enabled": true,
+                "position": "left",
+                "size": "large",
+                "density": "normal"
+            }
+        });
+        let path = std::env::temp_dir().join(format!(
+            "nokk-dock-config-test-{}.json",
+            std::process::id()
+        ));
+        assert!(write_config(&path, &root));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let small = SmallWindowConfig::from_root(&saved);
+        assert_eq!(small.position, SmallPosition::Left);
+        assert_eq!(small.size, SmallSize::Large);
+        assert_eq!(small.density, SmallDensity::Normal);
+        assert_eq!(saved["theme"]["preset"], json!("mint"));
+        let _ = std::fs::remove_file(&path);
+        // Una sezione non valida non rompe il caricamento.
+        root["small_window"] = json!("rotta");
+        assert_eq!(SmallWindowConfig::from_root(&root), SmallWindowConfig::default());
     }
 
     #[test]

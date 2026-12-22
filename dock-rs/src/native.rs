@@ -19,12 +19,18 @@ mod sys {
     pub const GWL_EXSTYLE: i32 = -20;
     pub const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     pub const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    pub const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    pub const SWP_NOOWNERZORDER: u32 = 0x0200;
+    pub const WM_MOUSEACTIVATE: u32 = 0x0021;
+    pub const MA_NOACTIVATE: isize = 3;
+    pub const SPI_GETWORKAREA: u32 = 0x0030;
     pub const SWP_NOSIZE: u32 = 0x0001;
     pub const SWP_NOMOVE: u32 = 0x0002;
     pub const SWP_NOZORDER: u32 = 0x0004;
     pub const SWP_NOACTIVATE: u32 = 0x0010;
     pub const SWP_FRAMECHANGED: u32 = 0x0020;
     pub const WM_NCCALCSIZE: u32 = 0x0083;
+    pub const RGN_OR: i32 = 2;
     pub const WM_HOTKEY: u32 = 0x0312;
     pub const MOD_ALT: u32 = 0x0001;
     pub const MOD_CONTROL: u32 = 0x0002;
@@ -109,18 +115,51 @@ mod sys {
         ) -> i32;
         pub fn IsClipboardFormatAvailable(format: u32) -> i32;
         pub fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        pub fn EmptyClipboard() -> i32;
         pub fn CloseClipboard() -> i32;
         pub fn GetClipboardData(format: u32) -> *mut c_void;
+        pub fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        pub fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            value: *mut c_void,
+            win_ini: u32,
+        ) -> i32;
+        pub fn GetDpiForSystem() -> u32;
+        pub fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        pub fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut c_void;
+        pub fn CreateRoundRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> *mut c_void;
+        pub fn CombineRgn(
+            destination: *mut c_void,
+            source1: *mut c_void,
+            source2: *mut c_void,
+            mode: i32,
+        ) -> i32;
+        pub fn DeleteObject(object: *mut c_void) -> i32;
     }
 
     /// Formato «testo» degli appunti (UTF-16).
     pub const CF_UNICODETEXT: u32 = 13;
+    pub const GMEM_MOVEABLE: u32 = 0x0002;
 
     pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
     pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        pub fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        pub fn GlobalFree(mem: *mut c_void) -> *mut c_void;
         pub fn GlobalLock(mem: *mut c_void) -> *mut c_void;
         pub fn GlobalUnlock(mem: *mut c_void) -> i32;
         pub fn GlobalSize(mem: *mut c_void) -> usize;
@@ -148,6 +187,96 @@ static INSTALLED_FOR: AtomicIsize = AtomicIsize::new(0);
 /// Finestra della barra, per non scambiarla per un'app a schermo intero.
 #[cfg(windows)]
 static OWN_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Vero nella finestra piccola: i clic non la attivano e non rubano il fuoco.
+#[cfg(windows)]
+static NO_ACTIVATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Ultima posizione applicata alla finestra piccola (per non richiamare
+/// `SetWindowPos` a ogni fotogramma), con l'ora dell'ultimo «sempre sopra».
+#[cfg(windows)]
+static SMALL_APPLIED: std::sync::Mutex<
+    Option<(isize, u8, i32, i32, i32, i32, std::time::Instant)>,
+> = std::sync::Mutex::new(None);
+
+/// Ultima regione applicata alla finestra: il ritaglio si aggiorna solo
+/// quando cambia davvero (misura, raggio o angoli).
+#[cfg(windows)]
+static CLIP_APPLIED: std::sync::Mutex<Option<(isize, i32, i32, i32, i32, i32)>> =
+    std::sync::Mutex::new(None);
+
+/// Ritaglia la finestra sulla forma arrotondata del pannello: fuori da lì la
+/// finestra non esiste, quindi gli angoli mostrano sempre lo sfondo anche se
+/// il driver (HDR/AMD) ignora l'alpha del contenuto OpenGL.
+#[cfg(windows)]
+pub fn clip_rounded(
+    frame: &mut eframe::Frame,
+    ctx: &eframe::egui::Context,
+    origin: eframe::egui::Rect,
+    panel: eframe::egui::Rect,
+    radius: f32,
+    square_top: bool,
+) {
+    let Some(hwnd) = window_hwnd(frame) else {
+        return;
+    };
+    let scale = ctx.pixels_per_point();
+    let left = ((panel.left() - origin.left()) * scale).round() as i32;
+    let top = ((panel.top() - origin.top()) * scale).round() as i32;
+    let right = ((panel.right() - origin.left()) * scale).round() as i32;
+    let bottom = ((panel.bottom() - origin.top()) * scale).round() as i32;
+    if right - left < 2 || bottom - top < 2 {
+        return;
+    }
+    let r = (radius * scale).round().max(0.0) as i32;
+    let key = (hwnd as isize, left, top, right, bottom, r);
+    {
+        let last = CLIP_APPLIED
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if *last == Some(key) {
+            return;
+        }
+    }
+    unsafe {
+        let region = if r > 0 {
+            sys::CreateRoundRectRgn(left, top, right, bottom, r * 2, r * 2)
+        } else {
+            sys::CreateRectRgn(left, top, right, bottom)
+        };
+        if region.is_null() {
+            return;
+        }
+        let mut final_region = region;
+        if square_top && r > 0 {
+            let strip = sys::CreateRectRgn(left, top, right, top + r);
+            if !strip.is_null() {
+                sys::CombineRgn(region, region, strip, sys::RGN_OR);
+                sys::DeleteObject(strip);
+            }
+        }
+        if sys::SetWindowRgn(hwnd, final_region, 1) == 0 {
+            sys::DeleteObject(final_region);
+            final_region = std::ptr::null_mut();
+        }
+        if !final_region.is_null() {
+            let mut last = CLIP_APPLIED
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *last = Some(key);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clip_rounded(
+    _frame: &mut eframe::Frame,
+    _ctx: &eframe::egui::Context,
+    _origin: eframe::egui::Rect,
+    _panel: eframe::egui::Rect,
+    _radius: f32,
+    _square_top: bool,
+) {
+}
 
 /// Finestra nativa (HWND) di questa finestra egui.
 #[cfg(windows)]
@@ -190,6 +319,162 @@ pub fn tool_window(frame: &mut eframe::Frame) {
                 | sys::SWP_FRAMECHANGED,
         );
     }
+}
+
+/// Area di lavoro dello schermo principale (senza barra delle applicazioni).
+#[cfg(windows)]
+fn work_area() -> Option<(i32, i32, i32, i32)> {
+    let mut rect = sys::Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe {
+        sys::SystemParametersInfoW(
+            sys::SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut sys::Rect as *mut core::ffi::c_void,
+            0,
+        )
+    };
+    if ok == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+/// Coordinata orizzontale della finestra piccola, dentro l'area di lavoro.
+#[cfg(windows)]
+fn small_x(
+    position: crate::small::SmallPosition,
+    left: i32,
+    right: i32,
+    width: f32,
+    gap: f32,
+) -> f32 {
+    let max_x = (right as f32 - width).max(left as f32);
+    let x = match position {
+        crate::small::SmallPosition::Left => left as f32 + gap,
+        crate::small::SmallPosition::Center => left as f32 + ((right - left) as f32 - width) / 2.0,
+        crate::small::SmallPosition::Right => right as f32 - width - gap,
+    };
+    x.clamp(left as f32, max_x)
+}
+
+/// Posizione iniziale (in punti) della finestra piccola, in basso sullo
+/// schermo. Il primo fotogramma la sistema poi in pixel esatti.
+#[cfg(windows)]
+pub fn small_initial_position(
+    position: crate::small::SmallPosition,
+    size: eframe::egui::Vec2,
+    gap: f32,
+) -> [f32; 2] {
+    let Some((left, top, right, bottom)) = work_area() else {
+        return [0.0, 0.0];
+    };
+    let dpi = unsafe { sys::GetDpiForSystem() };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let width = size.x * scale;
+    let height = size.y * scale;
+    let gap_px = gap * scale;
+    let x = small_x(position, left, right, width, gap_px);
+    let y = (bottom as f32 - height - gap_px).max(top as f32);
+    [x / scale, y / scale]
+}
+
+/// Sistena la finestra piccola: sempre sopra le altre, in basso, senza
+/// attivarsi e senza pulsanti nella barra delle applicazioni. I clic dentro
+/// restano ai suoi pulsanti; i clic sulle altre finestre arrivano a loro e la
+/// finestra piccola resta sopra.
+#[cfg(windows)]
+pub fn small_window(frame: &mut eframe::Frame, position: crate::small::SmallPosition, gap_px: f32) {
+    let Some(hwnd) = window_hwnd(frame) else {
+        return;
+    };
+    NO_ACTIVATE.store(true, Ordering::Relaxed);
+    let style = unsafe { sys::GetWindowLongPtrW(hwnd, sys::GWL_EXSTYLE) };
+    let wanted = (style | sys::WS_EX_NOACTIVATE | sys::WS_EX_TOOLWINDOW) & !sys::WS_EX_APPWINDOW;
+    if wanted != style {
+        unsafe {
+            sys::SetWindowLongPtrW(hwnd, sys::GWL_EXSTYLE, wanted);
+            sys::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                sys::SWP_NOMOVE
+                    | sys::SWP_NOSIZE
+                    | sys::SWP_NOZORDER
+                    | sys::SWP_NOACTIVATE
+                    | sys::SWP_FRAMECHANGED,
+            );
+        }
+    }
+    let mut rect = sys::Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { sys::GetWindowRect(hwnd, &mut rect) } == 0 {
+        return;
+    }
+    let width = (rect.right - rect.left) as f32;
+    let height = (rect.bottom - rect.top) as f32;
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let Some((left, top, right, bottom)) = work_area() else {
+        return;
+    };
+    let gap = gap_px.max(0.0);
+    let x = small_x(position, left, right, width, gap).round() as i32;
+    let y = (bottom as f32 - height - gap).max(top as f32).round() as i32;
+    let key = match position {
+        crate::small::SmallPosition::Left => 0u8,
+        crate::small::SmallPosition::Center => 1u8,
+        crate::small::SmallPosition::Right => 2u8,
+    };
+    let now = std::time::Instant::now();
+    let mut last = SMALL_APPLIED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some((previous, previous_key, px, py, pw, ph, at)) = *last {
+        if previous == hwnd as isize
+            && previous_key == key
+            && px == x
+            && py == y
+            && pw == rect.right - rect.left
+            && ph == rect.bottom - rect.top
+            && now.duration_since(at) < std::time::Duration::from_secs(1)
+        {
+            return;
+        }
+    }
+    unsafe {
+        // HWND_TOPMOST = -1: resta sopra anche quando un'altra finestra si attiva.
+        sys::SetWindowPos(
+            hwnd,
+            -1isize as *mut core::ffi::c_void,
+            x,
+            y,
+            0,
+            0,
+            sys::SWP_NOSIZE | sys::SWP_NOACTIVATE | sys::SWP_NOOWNERZORDER,
+        );
+    }
+    *last = Some((
+        hwnd as isize,
+        key,
+        x,
+        y,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        now,
+    ));
 }
 
 /// Ultima volta che il bordo è stato spento, e per quale finestra.
@@ -255,6 +540,11 @@ unsafe extern "system" fn window_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    // Finestra piccola: il clic non la attiva e non toglie il fuoco a nessuno,
+    // ma arriva comunque ai suoi pulsanti.
+    if message == sys::WM_MOUSEACTIVATE && NO_ACTIVATE.load(Ordering::Relaxed) {
+        return sys::MA_NOACTIVATE;
+    }
     if message == sys::WM_NCCALCSIZE && wparam != 0 && unsafe { sys::IsZoomed(hwnd) } == 0 {
         return 0;
     }
@@ -632,6 +922,43 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
+/// Copia testo negli appunti di Windows (UTF-16). Serve anche quando la
+/// finestra non ha il fuoco, come la finestra piccola.
+#[cfg(windows)]
+pub fn set_clipboard_text(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * core::mem::size_of::<u16>();
+    unsafe {
+        let mem = sys::GlobalAlloc(sys::GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            return false;
+        }
+        let pointer = sys::GlobalLock(mem);
+        if pointer.is_null() {
+            sys::GlobalFree(mem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, pointer as *mut u8, bytes);
+        sys::GlobalUnlock(mem);
+        if sys::OpenClipboard(std::ptr::null_mut()) == 0 {
+            sys::GlobalFree(mem);
+            return false;
+        }
+        sys::EmptyClipboard();
+        let ok = !sys::SetClipboardData(sys::CF_UNICODETEXT, mem).is_null();
+        sys::CloseClipboard();
+        if !ok {
+            sys::GlobalFree(mem);
+        }
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard_text(_text: &str) -> bool {
+    false
+}
+
 /// Toglie l'icona dalla tray alla chiusura del dock.
 #[cfg(windows)]
 pub fn stop_tray() {
@@ -660,6 +987,30 @@ pub fn quiet_frame(_frame: &mut eframe::Frame) {}
 /// La finestra strumento esiste solo su Windows.
 #[cfg(not(windows))]
 pub fn tool_window(_frame: &mut eframe::Frame) {}
+
+/// Su Windows la finestra piccola sta sempre sopra e non si attiva.
+#[cfg(not(windows))]
+pub fn small_window(
+    _frame: &mut eframe::Frame,
+    _position: crate::small::SmallPosition,
+    _gap_px: f32,
+) {
+}
+
+/// Posizione iniziale della finestra piccola sugli altri sistemi.
+#[cfg(not(windows))]
+pub fn small_initial_position(
+    position: crate::small::SmallPosition,
+    size: eframe::egui::Vec2,
+    gap: f32,
+) -> [f32; 2] {
+    let x = match position {
+        crate::small::SmallPosition::Left => gap,
+        crate::small::SmallPosition::Center => (1280.0 - size.x) / 2.0,
+        crate::small::SmallPosition::Right => 1280.0 - size.x - gap,
+    };
+    [x, 800.0 - size.y - gap]
+}
 
 /// La scorciatoia globale per ora esiste solo su Windows.
 #[cfg(not(windows))]
