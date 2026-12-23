@@ -304,11 +304,15 @@ scorciatoie e le parole chiave è nel launcher: scrivi **`?`** oppure scegli
 - **Timer e sveglie**: «timer 5 min», «timer 90s», «timer 2 ore», «timer 1 h 30 min»,
   «t 5m»; «sveglia 7:30», «a 07:30», «alarm 7:30» (suona oggi se l'ora è ancora
   avanti, altrimenti domani). I promemoria stanno in `reminders.json` accanto a
-  `dock.json`; la dock controlla ogni mezzo secondo e alla scadenza manda un
+  `dock.json`; un thread del processo NOKK Dock controlla ogni mezzo secondo,
+  anche con la barra nascosta o il launcher chiuso, e alla scadenza manda un
   avviso di sistema (fumetto nella tray su Windows, `notify-send` su Linux).
-  I timer attivi compaiono come risultati (sezione «Timer», anche a ricerca
-  vuota): Invio li annulla. Annulla anche la sveglia già scaduta? No: se non
-  c'è più vuol dire che è già suonata.
+  Prima di mostrare l'avviso toglie il timer da `reminders.json` (con il
+  lucchetto `reminders.lock`), così avvisa una sola volta. Se il processo è
+  chiuso del tutto, i timer restano nel file: quelli scaduti avvisano una volta
+  alla riapertura. I timer attivi compaiono come risultati (sezione «Timer»,
+  anche a ricerca vuota): Invio li annulla. Annulla anche la sveglia già
+  scaduta? No: se non c'è più vuol dire che è già suonata.
 - **Conversioni di unità**: «10 km in miglia», «72 f in c», «1 gb in mb»,
   «100 km/h in mph», «1 h in min», «-40 f in c», «1,5 km in m», con le forme
   brevi «u 10km mi», «converti 5 kg in lb». Lunghezze, pesi, temperature,
@@ -582,11 +586,13 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
 
 ## Se qualcosa non va
 
-- **Il timer non avvisa**: l'avviso lo manda la dock, non il launcher (che si
-  chiude dopo Invio). Tieni la dock aperta (sta nella tray). Su Windows compare
-  un fumetto della tray: se le notifiche sono disattivate o «Non disturbare» è
+- **Il timer non avvisa**: l'avviso lo manda il processo NOKK Dock con un
+  thread suo, anche con la barra nascosta o il launcher chiuso. Se chiudi del
+  tutto NOKK Dock (tray → Esci, o Esc sulla barra), il processo finisce e i
+  timer scaduti avvisano una volta alla riapertura. Su Windows compare un
+  fumetto della tray: se le notifiche sono disattivate o «Non disturbare» è
   acceso, non si vede. I timer attivi sono in `reminders.json` accanto a
-  `dock.json`: puoi cancellarli da lì, a dock chiusa.
+  `dock.json`: puoi cancellarli da lì, a processo chiuso.
 - **La sveglia suona nel giorno sbagliato**: parte dall'ora locale del PC e
   sceglie oggi se l'ora è ancora avanti, altrimenti domani. Controlla l'ora e il
   fuso del sistema.
@@ -649,7 +655,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centocinquantadue test coprono la parte senza interfaccia: comandi in più
+Centocinquantaquattro test coprono la parte senza interfaccia: comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
 processi filtrati e ordinati, ricerca file, appunti, elenco di aiuto, risultati

@@ -547,8 +547,6 @@ pub struct Dock {
     ext_remove_pending: Option<String>,
     /// Cartelle per la ricerca file, come testo nel campo delle impostazioni.
     files_text: String,
-    /// Ultimo controllo dei timer e delle sveglie scaduti.
-    reminders_at: Instant,
 }
 
 impl Dock {
@@ -625,7 +623,6 @@ impl Dock {
             extensions_loaded: false,
             ext_remove_pending: None,
             files_text,
-            reminders_at: Instant::now() - Duration::from_secs(1),
         }
     }
 
@@ -2730,11 +2727,6 @@ impl eframe::App for Dock {
             }
         }
         self.drain();
-        // Timer e sveglie: ogni mezzo secondo si guarda se qualcuno è scaduto.
-        if self.reminders_at.elapsed() >= Duration::from_millis(500) {
-            self.reminders_at = Instant::now();
-            crate::tools::check_reminders(&self.config_path);
-        }
         self.debug_sizes(&ctx);
         self.sync_art(&ctx);
         // Al primo fotogramma si dà alla finestra la misura e il posto giusti.
@@ -2884,6 +2876,11 @@ pub fn run(opaque: bool) -> eframe::Result {
         crate::api::ApiConfig::from_value(&root),
         crate::voice::VoiceConfig::from_value(&root),
     );
+    // Timer e sveglie: un thread del processo, indipendente dalla finestra e
+    // dai fotogrammi. Gira anche con la barra nascosta o fuori schermo; se il
+    // processo si chiude, i promemoria restano in reminders.json e gli scaduti
+    // avvisano una volta alla riapertura.
+    crate::tools::spawn_reminder_watch(config_path.clone());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(DEFAULT_COMPACT)

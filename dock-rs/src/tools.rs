@@ -319,8 +319,36 @@ pub fn cancel_reminder(config_path: &Path, id: &str) -> bool {
     true
 }
 
+pub fn reminders_lock_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("reminders.lock")
+}
+
 /// Toglie e restituisce i promemoria scaduti entro `now` (secondi Unix).
+///
+/// Il file viene letto e riscritto con un lucchetto su `reminders.lock`: un
+/// solo controllo alla volta, anche fra processi diversi. La scrittura di
+/// `reminders.json` (senza gli scaduti) arriva prima del valore di ritorno,
+/// quindi l'avviso si mostra solo dopo che il timer è già stato segnato come
+/// avvisato: un secondo controllo non lo trova più.
 pub fn take_due_reminders(config_path: &Path, now: i64) -> Vec<Reminder> {
+    let lock_path = reminders_lock_path(config_path);
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _guard = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            // Un altro controllo è già al lavoro: si riprova al giro dopo.
+            Err(_) => return Vec::new(),
+        },
+        // Senza lucchetto si controlla lo stesso: meglio un avviso che nessuno.
+        Err(_) => None,
+    };
     let reminders = load_reminders(config_path);
     if reminders.is_empty() {
         return Vec::new();
@@ -330,6 +358,8 @@ pub fn take_due_reminders(config_path: &Path, now: i64) -> Vec<Reminder> {
     if !due.is_empty() {
         save_reminders(config_path, &pending);
     }
+    // Qui `_guard` viene lasciato e il lucchetto si libera, con il file già
+    // scritto.
     due
 }
 
@@ -344,6 +374,22 @@ pub fn check_reminders(config_path: &Path) {
         };
         notify(title, &format!("{} scaduto.", reminder.label));
     }
+}
+
+/// Avvia il controllo periodico dei promemoria in un thread del processo.
+///
+/// Il thread non dipende dalla finestra né dai fotogrammi dell'interfaccia:
+/// continua a girare con la barra nascosta o fuori schermo. Il primo giro è
+/// subito, così i timer scaduti mentre il programma era chiuso avvisano una
+/// volta all'avvio. Il file viene aggiornato prima dell'avviso (vedi
+/// `take_due_reminders`), quindi ogni timer avvisa una sola volta.
+pub fn spawn_reminder_watch(config_path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("nokk-reminders".to_owned())
+        .spawn(move || loop {
+            check_reminders(&config_path);
+            std::thread::sleep(Duration::from_millis(500));
+        });
 }
 
 fn escape_single(text: &str) -> String {
@@ -3006,6 +3052,79 @@ mod tests {
         assert_eq!(timestamp_result(&TimestampInput::Unix(i64::MIN)), None);
         let last = parse_date("31/12/9999").unwrap();
         assert!(timestamp_result(&TimestampInput::Date(last, 23, 59)).is_some());
+    }
+
+    #[test]
+    fn overdue_reminders_are_taken_once_and_survivors_stay() {
+        let dir = temp_dir("due-once");
+        let config = dir.join("dock.json");
+        let make = |id: &str, kind: ReminderKind, label: &str, due: i64| Reminder {
+            id: id.to_owned(),
+            kind,
+            label: label.to_owned(),
+            due,
+        };
+        save_reminders(
+            &config,
+            &[
+                make("a", ReminderKind::Timer, "Timer A", 100),
+                make("b", ReminderKind::Alarm, "Sveglia B", 100),
+                make("c", ReminderKind::Timer, "Timer C", 500),
+            ],
+        );
+        // All'avvio (o a un controllo qualunque) gli scaduti escono una volta
+        // sola e il file li perde prima dell'avviso.
+        let first = take_due_reminders(&config, 200);
+        let ids: Vec<&str> = first.iter().map(|reminder| reminder.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+        assert!(take_due_reminders(&config, 200).is_empty());
+        let left = load_reminders(&config);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "c");
+        // Il terzo scade dopo: un solo avviso anche per lui.
+        let later = take_due_reminders(&config, 600);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].id, "c");
+        assert!(take_due_reminders(&config, 600).is_empty());
+        assert!(load_reminders(&config).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_checks_never_duplicate_a_reminder() {
+        use std::sync::{Arc, Barrier};
+        let dir = temp_dir("due-race");
+        let config = dir.join("dock.json");
+        let reminders: Vec<Reminder> = (0..40)
+            .map(|index| Reminder {
+                id: format!("r{index}"),
+                kind: ReminderKind::Timer,
+                label: format!("Timer {index}"),
+                due: 10,
+            })
+            .collect();
+        save_reminders(&config, &reminders);
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let config = config.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                take_due_reminders(&config, 100)
+            }));
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for handle in handles {
+            ids.extend(handle.join().unwrap().into_iter().map(|reminder| reminder.id));
+        }
+        ids.sort();
+        let total = ids.len();
+        ids.dedup();
+        assert_eq!(total, 40, "ogni timer scaduto va avvisato una volta");
+        assert_eq!(ids.len(), 40, "nessun timer avvisato due volte");
+        assert!(load_reminders(&config).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
