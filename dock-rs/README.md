@@ -321,7 +321,8 @@ scorciatoie e le parole chiave è nel launcher: scrivi **`?`** oppure scegli
 - **Hash**: «md5 testo», «sha1 testo», «sha256 testo», «hash testo» (mostra
   tutti e tre), «hash file <percorso>», «md5 file <percorso>»… MD5, SHA-1 e
   SHA-256 sono implementati in `src/tools.rs` (nessun servizio esterno); il
-  file si legge in un thread e l'hash finisce negli appunti.
+  file si legge a blocchi in un thread (streaming: va bene anche per file da
+  GB) e l'hash finisce negli appunti.
 - **UUID**: «uuid» (o «uuid v4», «genera uuid») genera un UUID versione 4 e
   Invio lo copia.
 - **Password**: «password» (16 caratteri, maiuscole e numeri), «password 20
@@ -353,6 +354,12 @@ scorciatoie e le parole chiave è nel launcher: scrivi **`?`** oppure scegli
   che c'è.
 - **Aiuto**: «?», «aiuto», «help» apre l'elenco di tutti i comandi, le
   scorciatoie e le parole chiave.
+
+Titoli e sottotitoli dei risultati stanno su una riga sola e i testi lunghi
+(hash, JSON, password, elenchi di processi, file, estensioni, aiuto) si
+accorciano con «…»; il testo intero resta sempre in Tab → «Copia». Gli elenchi
+oltre 50 voci finiscono con una riga «… e altri N risultati» invece di mostrarle
+tutte. L'output degli script resta limitato a 4 MiB.
 
 I lavori lunghi (esecuzione delle estensioni, hash di file, elenchi di
 processi, ricerca file) girano in un thread separato: l'interfaccia resta
@@ -655,8 +662,9 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centocinquantaquattro test coprono la parte senza interfaccia: comandi in più
-(timer e sveglie, conversioni con casi limite, hash con vettori noti, UUID v4,
+Centocinquantanove test coprono la parte senza interfaccia: comandi in più
+(timer e sveglie, conversioni con casi limite, hash con vettori noti e a
+blocchi, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
 processi filtrati e ordinati, ricerca file, appunti, elenco di aiuto, risultati
 dinamici del launcher, conferma prima di terminare un processo, ricerca fuzzy

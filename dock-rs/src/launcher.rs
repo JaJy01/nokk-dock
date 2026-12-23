@@ -2170,9 +2170,18 @@ fn extension_text_item(title: &str, text: &str) -> ExtensionItem {
     }
 }
 
+/// Massimo di voci mostrate in un elenco (estensioni, processi, file, aiuto):
+/// oltre quella soglia c'è una riga finale «… e altri N risultati».
+pub const MAX_LIST_ITEMS: usize = 50;
+/// Limiti di titolo e sottotitolo negli elenchi: una riga sola, con «…».
+/// Il testo intero resta nell'azione «Copia» del pannello Tab.
+pub const LIST_TITLE_MAX: usize = 70;
+pub const LIST_SUBTITLE_MAX: usize = 100;
+
 /// Trasforma le voci stampate da un'estensione in risultati del launcher.
 pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -> Vec<ResultItem> {
-    items
+    let shown = items.len().min(MAX_LIST_ITEMS);
+    let mut results: Vec<ResultItem> = items[..shown]
         .iter()
         .enumerate()
         .map(|(index, item)| {
@@ -2227,8 +2236,8 @@ pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -
             };
             ResultItem {
                 id: format!("extitem:{extension_id}:{index}"),
-                title: item.title.clone(),
-                subtitle: item.subtitle.clone(),
+                title: one_line(&item.title, LIST_TITLE_MAX),
+                subtitle: one_line(&item.subtitle, LIST_SUBTITLE_MAX),
                 icon,
                 category: "Risultati".to_owned(),
                 keywords: Vec::new(),
@@ -2245,7 +2254,31 @@ pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -
                 recent: None,
             }
         })
-        .collect()
+        .collect();
+    if items.len() > shown {
+        let extra = items.len() - shown;
+        let title = format!("… e altri {extra} risultati");
+        results.push(ResultItem {
+            id: format!("extitem:{extension_id}:more"),
+            title: title.clone(),
+            subtitle: "Restringi la ricerca o il filtro per vederli".to_owned(),
+            icon: "…".to_owned(),
+            category: "Risultati".to_owned(),
+            keywords: Vec::new(),
+            action: CmdAction::CopyText { text: title },
+            secondary: Vec::new(),
+            copy: None,
+            folder: None,
+            admin: None,
+            needs_confirm: false,
+            title_hits: Vec::new(),
+            subtitle_hits: Vec::new(),
+            score: 0.0,
+            order: shown,
+            recent: None,
+        });
+    }
+    results
 }
 
 // ---------------------------------------------------------------- esecuzione
@@ -4366,6 +4399,67 @@ mod tests {
         assert_eq!(results[3].copy.as_deref(), Some("ciao"));
         let actions = panel_actions(&results[1]);
         assert!(actions.iter().any(|action| action.title == "Copia"));
+    }
+
+    #[test]
+    fn long_list_items_are_compact_and_full_text_stays_in_copy() {
+        let long_title = format!("Titolo {}", "lungo ".repeat(40));
+        let long_subtitle = format!("Sottotitolo\n{}con righe", "molto ".repeat(40));
+        let full_text = "testo intero ".repeat(100);
+        let items = vec![ExtensionItem {
+            title: long_title.clone(),
+            subtitle: long_subtitle.clone(),
+            icon: "X".to_owned(),
+            action: ExtensionItemAction::Copy {
+                text: full_text.clone(),
+            },
+        }];
+        let results = extension_items_to_results("ext", &items);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].title.chars().count() <= LIST_TITLE_MAX);
+        assert!(results[0].title.ends_with('…'));
+        assert!(!results[0].title.contains('\n'));
+        assert!(results[0].subtitle.chars().count() <= LIST_SUBTITLE_MAX);
+        assert!(results[0].subtitle.ends_with('…'));
+        assert!(!results[0].subtitle.contains('\n'));
+        assert_eq!(results[0].copy.as_deref(), Some(full_text.as_str()));
+        let actions = panel_actions(&results[0]);
+        assert!(actions.iter().any(|action| matches!(&action.action, CmdAction::CopyText { text } if text == &full_text)));
+
+        // Aiuto: ogni riga sta in una riga sola, il testo pieno è in Copia.
+        let help = tools::help_items();
+        let compact = extension_items_to_results("nokk", &help);
+        assert_eq!(compact.len(), help.len());
+        for item in &compact {
+            assert!(item.title.chars().count() <= LIST_TITLE_MAX);
+            assert!(item.subtitle.chars().count() <= LIST_SUBTITLE_MAX);
+            assert!(!item.title.contains('\n') && !item.subtitle.contains('\n'));
+            assert!(item.copy.is_some());
+        }
+    }
+
+    #[test]
+    fn long_lists_end_with_how_many_results_are_missing() {
+        let make = |count: usize| -> Vec<ExtensionItem> {
+            (0..count)
+                .map(|index| ExtensionItem {
+                    title: format!("Voce {index}"),
+                    subtitle: "dettaglio".to_owned(),
+                    icon: "X".to_owned(),
+                    action: ExtensionItemAction::None,
+                })
+                .collect()
+        };
+        let results = extension_items_to_results("ext", &make(MAX_LIST_ITEMS + 7));
+        assert_eq!(results.len(), MAX_LIST_ITEMS + 1);
+        assert_eq!(results[MAX_LIST_ITEMS].title, "… e altri 7 risultati");
+        assert_eq!(results[MAX_LIST_ITEMS].icon, "…");
+        assert_eq!(results[0].title, "Voce 0");
+        let exact = extension_items_to_results("ext", &make(MAX_LIST_ITEMS));
+        assert_eq!(exact.len(), MAX_LIST_ITEMS);
+        assert!(!exact.iter().any(|item| item.title.starts_with("… e altri")));
+        let short = extension_items_to_results("ext", &make(3));
+        assert_eq!(short.len(), 3);
     }
 
     #[test]

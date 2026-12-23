@@ -731,124 +731,241 @@ impl HashAlg {
     }
 }
 
-pub fn md5(data: &[u8]) -> [u8; 16] {
+/// Accumula i byte in blocchi da 64 e aggiunge in fondo il padding con la
+/// lunghezza in bit. Serve agli hash a pezzi: la memoria usata resta poca
+/// anche per file da GB.
+struct BlockBuffer {
+    block: [u8; 64],
+    len: usize,
+}
+
+impl BlockBuffer {
+    fn new() -> Self {
+        Self {
+            block: [0u8; 64],
+            len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8], mut process: impl FnMut(&[u8; 64])) {
+        if self.len > 0 {
+            let take = (64 - self.len).min(data.len());
+            self.block[self.len..self.len + take].copy_from_slice(&data[..take]);
+            self.len += take;
+            data = &data[take..];
+            if self.len == 64 {
+                process(&self.block);
+                self.len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (chunk, rest) = data.split_at(64);
+            let block: &[u8; 64] = chunk.try_into().expect("blocco da 64 byte");
+            process(block);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.len = data.len();
+        }
+    }
+
+    fn finish(mut self, total_bytes: u64, big_endian: bool, mut process: impl FnMut(&[u8; 64])) {
+        let bit_len = total_bytes.wrapping_mul(8);
+        self.block[self.len] = 0x80;
+        self.len += 1;
+        if self.len > 56 {
+            self.block[self.len..].fill(0);
+            process(&self.block);
+            self.len = 0;
+        }
+        self.block[self.len..56].fill(0);
+        let length = if big_endian {
+            bit_len.to_be_bytes()
+        } else {
+            bit_len.to_le_bytes()
+        };
+        self.block[56..64].copy_from_slice(&length);
+        process(&self.block);
+    }
+}
+
+fn md5_block(state: &mut [u32; 4], chunk: &[u8; 64]) {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
         15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
-    let mut message = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
+    let mut m = [0u32; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+        *word = u32::from_le_bytes([
+            chunk[i * 4],
+            chunk[i * 4 + 1],
+            chunk[i * 4 + 2],
+            chunk[i * 4 + 3],
+        ]);
     }
-    message.extend_from_slice(&bit_len.to_le_bytes());
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
-    for chunk in message.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            *word = u32::from_le_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let k = (((i as f64) + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-            let temp = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(m[g]);
-            b = b.wrapping_add(sum.rotate_left(S[i]));
-            a = temp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+    let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
+    for i in 0..64 {
+        let (f, g) = match i / 16 {
+            0 => ((b & c) | (!b & d), i),
+            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+            2 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | !d), (7 * i) % 16),
+        };
+        let k = (((i as f64) + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+        let temp = d;
+        d = c;
+        c = b;
+        let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(m[g]);
+        b = b.wrapping_add(sum.rotate_left(S[i]));
+        a = temp;
     }
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    out
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+}
+
+struct Md5 {
+    state: [u32; 4],
+    buffer: BlockBuffer,
+    total: u64,
+}
+
+impl Md5 {
+    fn new() -> Self {
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            buffer: BlockBuffer::new(),
+            total: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let Self {
+            state,
+            buffer,
+            total,
+        } = self;
+        *total = total.wrapping_add(data.len() as u64);
+        buffer.update(data, |block| md5_block(state, block));
+    }
+
+    fn finalize(self) -> [u8; 16] {
+        let Self {
+            mut state,
+            buffer,
+            total,
+        } = self;
+        buffer.finish(total, false, |block| md5_block(&mut state, block));
+        let mut out = [0u8; 16];
+        for (index, word) in state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+}
+
+pub fn md5(data: &[u8]) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+fn sha1_block(state: &mut [u32; 5], chunk: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            chunk[i * 4],
+            chunk[i * 4 + 1],
+            chunk[i * 4 + 2],
+            chunk[i * 4 + 3],
+        ]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
+    for i in 0..80 {
+        let (f, k) = match i / 20 {
+            0 => ((b & c) | (!b & d), 0x5a82_7999u32),
+            1 => (b ^ c ^ d, 0x6ed9_eba1),
+            2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+            _ => (b ^ c ^ d, 0xca62_c1d6),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(w[i]);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
+
+struct Sha1 {
+    state: [u32; 5],
+    buffer: BlockBuffer,
+    total: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xefcd_ab89,
+                0x98ba_dcfe,
+                0x1032_5476,
+                0xc3d2_e1f0,
+            ],
+            buffer: BlockBuffer::new(),
+            total: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let Self {
+            state,
+            buffer,
+            total,
+        } = self;
+        *total = total.wrapping_add(data.len() as u64);
+        buffer.update(data, |block| sha1_block(state, block));
+    }
+
+    fn finalize(self) -> [u8; 20] {
+        let Self {
+            mut state,
+            buffer,
+            total,
+        } = self;
+        buffer.finish(total, true, |block| sha1_block(&mut state, block));
+        let mut out = [0u8; 20];
+        for (index, word) in state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
 }
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut message = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_len.to_be_bytes());
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    for chunk in message.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for i in 0..80 {
-            let (f, k) = match i / 20 {
-                0 => ((b & c) | (!b & d), 0x5a82_7999u32),
-                1 => (b ^ c ^ d, 0x6ed9_eba1),
-                2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(w[i]);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut hasher = Sha1::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
-pub fn sha256(data: &[u8]) -> [u8; 32] {
+fn sha256_block(state: &mut [u32; 8], chunk: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
         0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
@@ -861,77 +978,108 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
         0xc671_78f2,
     ];
-    let mut message = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            chunk[i * 4],
+            chunk[i * 4 + 1],
+            chunk[i * 4 + 2],
+            chunk[i * 4 + 3],
+        ]);
     }
-    message.extend_from_slice(&bit_len.to_be_bytes());
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    for chunk in message.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
     }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+        (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
     }
-    out
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(hh);
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: BlockBuffer,
+    total: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buffer: BlockBuffer::new(),
+            total: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let Self {
+            state,
+            buffer,
+            total,
+        } = self;
+        *total = total.wrapping_add(data.len() as u64);
+        buffer.update(data, |block| sha256_block(state, block));
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        let Self {
+            mut state,
+            buffer,
+            total,
+        } = self;
+        buffer.finish(total, true, |block| sha256_block(&mut state, block));
+        let mut out = [0u8; 32];
+        for (index, word) in state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 /// Hash di un testo in esadecimale minuscolo.
@@ -943,14 +1091,61 @@ pub fn hash_text(algorithm: HashAlg, text: &str) -> String {
     }
 }
 
-/// Hash di un file (letto tutto in memoria: va chiamato in un thread).
+enum StreamHasher {
+    Md5(Md5),
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
+
+impl StreamHasher {
+    fn new(algorithm: HashAlg) -> Self {
+        match algorithm {
+            HashAlg::Md5 => StreamHasher::Md5(Md5::new()),
+            HashAlg::Sha1 => StreamHasher::Sha1(Sha1::new()),
+            HashAlg::Sha256 => StreamHasher::Sha256(Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            StreamHasher::Md5(hasher) => hasher.update(data),
+            StreamHasher::Sha1(hasher) => hasher.update(data),
+            StreamHasher::Sha256(hasher) => hasher.update(data),
+        }
+    }
+
+    fn finalize(self) -> Vec<u8> {
+        match self {
+            StreamHasher::Md5(hasher) => hasher.finalize().to_vec(),
+            StreamHasher::Sha1(hasher) => hasher.finalize().to_vec(),
+            StreamHasher::Sha256(hasher) => hasher.finalize().to_vec(),
+        }
+    }
+}
+
+/// Hash di un file letto a blocchi: la memoria usata resta piccola anche per
+/// file molto grandi. Va chiamato in un thread.
 pub fn hash_file(path: &Path, algorithm: HashAlg) -> Result<String, String> {
-    let data = std::fs::read(path).map_err(|err| format!("File non leggibile: {err}"))?;
-    Ok(match algorithm {
-        HashAlg::Md5 => hex(&md5(&data)),
-        HashAlg::Sha1 => hex(&sha1(&data)),
-        HashAlg::Sha256 => hex(&sha256(&data)),
-    })
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("File non trovato: {}", path.display())
+        } else {
+            format!("File non leggibile ({}): {err}", path.display())
+        }
+    })?;
+    let mut hasher = StreamHasher::new(algorithm);
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("File non leggibile ({}): {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
 /// Riconosce «md5 testo», «sha1 testo», «sha256 testo», «hash testo»,
@@ -1970,6 +2165,11 @@ pub fn help_items() -> Vec<crate::extensions::ExtensionItem> {
 
 use crate::launcher::{CmdAction, ResultItem};
 
+/// Limiti di titolo e sottotitolo dei risultati dinamici: il testo intero
+/// resta in `copy`, quindi Tab → «Copia» lo dà sempre completo.
+const TOOL_TITLE_MAX: usize = 80;
+const TOOL_SUBTITLE_MAX: usize = 120;
+
 fn one_line(text: &str, max_chars: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max_chars {
@@ -1994,8 +2194,8 @@ fn tool_item(
 ) -> ResultItem {
     let item = ResultItem {
         id,
-        title,
-        subtitle,
+        title: one_line(&title, TOOL_TITLE_MAX),
+        subtitle: one_line(&subtitle, TOOL_SUBTITLE_MAX),
         icon: icon.to_owned(),
         category: category.to_owned(),
         keywords: keywords.iter().map(|word| (*word).to_owned()).collect(),
@@ -2561,6 +2761,122 @@ mod tests {
             hash_text(HashAlg::Sha256, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn streaming_hashers_match_one_shot_on_any_chunk_split() {
+        let data: Vec<u8> = (0..300u32).map(|index| (index * 37 % 251) as u8).collect();
+        let splits: [&[usize]; 3] = [
+            &[1; 300],
+            &[63, 64, 65, 1, 2, 127, 3, 100, 100],
+            &[128, 64, 64, 44],
+        ];
+        for sizes in splits {
+            let mut h_md5 = Md5::new();
+            let mut h_sha1 = Sha1::new();
+            let mut h_sha256 = Sha256::new();
+            let mut offset = 0usize;
+            for &size in sizes {
+                if offset >= data.len() {
+                    break;
+                }
+                let end = (offset + size).min(data.len());
+                let part = &data[offset..end];
+                h_md5.update(part);
+                h_sha1.update(part);
+                h_sha256.update(part);
+                offset = end;
+            }
+            if offset < data.len() {
+                let rest = &data[offset..];
+                h_md5.update(rest);
+                h_sha1.update(rest);
+                h_sha256.update(rest);
+            }
+            assert_eq!(h_md5.finalize(), md5(&data));
+            assert_eq!(h_sha1.finalize(), sha1(&data));
+            assert_eq!(h_sha256.finalize(), sha256(&data));
+        }
+        // Anche il testo vuoto passa dal buffer a blocchi.
+        assert_eq!(Md5::new().finalize(), md5(b""));
+        assert_eq!(Sha1::new().finalize(), sha1(b""));
+        assert_eq!(Sha256::new().finalize(), sha256(b""));
+    }
+
+    #[test]
+    fn hash_file_streams_large_files_and_reports_clear_errors() {
+        let dir = temp_dir("hash-stream");
+        // Vettori noti per un milione di «a» (NIST).
+        let big = dir.join("grande.txt");
+        std::fs::write(&big, vec![b'a'; 1_000_000]).unwrap();
+        assert_eq!(
+            hash_file(&big, HashAlg::Md5).unwrap(),
+            "7707d6ae4e027c70eea2a935c2296f21"
+        );
+        assert_eq!(
+            hash_file(&big, HashAlg::Sha1).unwrap(),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+        assert_eq!(
+            hash_file(&big, HashAlg::Sha256).unwrap(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        // File vuoto e file binario: stessi valori del calcolo in un colpo.
+        let empty = dir.join("vuoto.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            hash_file(&empty, HashAlg::Md5).unwrap(),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            hash_file(&empty, HashAlg::Sha256).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let binary: Vec<u8> = (0..200u32).map(|index| (index * 91 % 256) as u8).collect();
+        let file = dir.join("dati.bin");
+        std::fs::write(&file, &binary).unwrap();
+        assert_eq!(hash_file(&file, HashAlg::Md5).unwrap(), hex(&md5(&binary)));
+        assert_eq!(hash_file(&file, HashAlg::Sha1).unwrap(), hex(&sha1(&binary)));
+        assert_eq!(hash_file(&file, HashAlg::Sha256).unwrap(), hex(&sha256(&binary)));
+        // Errori chiari: file che non c'è e percorso che non è un file leggibile.
+        let missing = hash_file(&dir.join("manca.bin"), HashAlg::Md5).unwrap_err();
+        assert!(missing.contains("File non trovato"), "{missing}");
+        #[cfg(not(windows))]
+        {
+            let folder = hash_file(&dir, HashAlg::Md5).unwrap_err();
+            assert!(folder.contains("non leggibile"), "{folder}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_tool_results_are_compact_and_copy_is_complete() {
+        let root = json!({});
+        let now = fixed_now();
+        assert_eq!(one_line("ciao   mondo\nnuova riga", 12), "ciao mondo…");
+        assert_eq!(one_line("corto", 12), "corto");
+
+        let mut order = 0usize;
+        let (items, _) = dynamic_items("password 128", &root, now, &mut order);
+        assert!(items[0].title.chars().count() <= TOOL_TITLE_MAX);
+        assert!(items[0].title.ends_with('…'));
+        assert_eq!(items[0].copy.as_deref().unwrap().chars().count(), 128);
+
+        let big = format!("{{\"testo\":\"{}\"}}", "parola ".repeat(200));
+        let mut order = 0usize;
+        let (items, _) = dynamic_items(&format!("json {big}"), &root, now, &mut order);
+        assert!(items[0].title.chars().count() <= TOOL_TITLE_MAX);
+        assert!(items[0].subtitle.chars().count() <= TOOL_SUBTITLE_MAX);
+        assert!(!items[0].title.contains('\n'));
+        assert!(!items[0].subtitle.contains('\n'));
+        let full = items[0].copy.as_deref().unwrap();
+        assert!(full.contains('\n'));
+        assert!(full.chars().count() > 1000);
+
+        let mut order = 0usize;
+        let (items, _) = dynamic_items("md5 ciao", &root, now, &mut order);
+        assert_eq!(items[0].title.chars().count(), 32);
+        assert_eq!(items[0].copy.as_deref(), Some(items[0].title.as_str()));
     }
 
     #[test]
