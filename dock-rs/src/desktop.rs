@@ -962,6 +962,154 @@ fn play_button_line(lines: &[OcrLine]) -> Option<(i32, i32)> {
     best.map(|(_, _, cx, cy)| (cx, cy))
 }
 
+/// Ordina le lettere che l'OCR confonde con i numeri («1v1» letto «ivi»).
+#[allow(dead_code)]
+fn ocr_key(word: &str) -> String {
+    word.chars()
+        .map(|ch| match ch {
+            '0' => 'o',
+            '1' | 'l' | 'i' | '|' => 'i',
+            '2' => 'z',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '6' => 'g',
+            '7' => 't',
+            '8' => 'b',
+            other => other,
+        })
+        .collect()
+}
+
+/// Vero se la riga letta dall'OCR riporta esattamente il nome della playlist
+/// (maiuscole, accenti, punteggiatura e spazi in più ignorati; «1» e «i/l»
+/// confusi dall'OCR valgono uguali).
+#[allow(dead_code)]
+fn line_matches_playlist_name(name: &str, line: &str) -> bool {
+    let wanted: Vec<String> = name_tokens(name).iter().map(|t| ocr_key(t)).collect();
+    let heard: Vec<String> = name_tokens(line).iter().map(|t| ocr_key(t)).collect();
+    if wanted.is_empty() || wanted.len() != heard.len() {
+        return false;
+    }
+    fn place(index: usize, wanted: &[String], heard: &[String], used: &mut [bool]) -> bool {
+        if index == wanted.len() {
+            return true;
+        }
+        for (i, word) in heard.iter().enumerate() {
+            if !used[i] && *word == wanted[index] {
+                used[i] = true;
+                if place(index + 1, wanted, heard, used) {
+                    return true;
+                }
+                used[i] = false;
+            }
+        }
+        false
+    }
+    let mut used = vec![false; heard.len()];
+    place(0, &wanted, &heard, &mut used)
+}
+
+/// Riga dei risultati di ricerca che riporta il nome della playlist.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+struct PlaylistRow {
+    x: i32,
+    y: i32,
+    text: String,
+    playlist_badge: bool,
+}
+
+/// Cerca nell'elenco dei risultati (non nella barra di ricerca in alto e non
+/// nelle sezioni laterali) le righe che riportano il nome chiesto. Prima le
+/// righe con il badge «Playlist» sulla stessa riga, poi dall'alto in basso.
+#[allow(dead_code)]
+fn playlist_rows(
+    name: &str,
+    lines: &[OcrLine],
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> Vec<PlaylistRow> {
+    let x_min = left + width * 24 / 100;
+    let x_max = left + width * 72 / 100;
+    let y_min = top + height * 20 / 100;
+    let y_max = top + height * 96 / 100;
+    let badge_x = left + width * 55 / 100;
+    let mut rows: Vec<PlaylistRow> = Vec::new();
+    for line in lines {
+        let cx = (line.x1 + line.x2) / 2;
+        let cy = (line.y1 + line.y2) / 2;
+        if line.x1 < x_min || line.x1 > x_max || cy < y_min || cy > y_max {
+            continue;
+        }
+        if !line_matches_playlist_name(name, &line.text) {
+            continue;
+        }
+        let badge = lines.iter().any(|other| {
+            other.x1 >= badge_x
+                && other.y1 <= line.y2 + 12
+                && other.y2 >= line.y1 - 12
+                && fold(&other.text)
+                    .split_whitespace()
+                    .any(|word| word == "playlist")
+        });
+        rows.push(PlaylistRow {
+            x: cx,
+            y: cy,
+            text: line.text.clone(),
+            playlist_badge: badge,
+        });
+    }
+    rows.sort_by(|a, b| b.playlist_badge.cmp(&a.playlist_badge).then(a.y.cmp(&b.y)));
+    let mut unique: Vec<PlaylistRow> = Vec::new();
+    for row in rows {
+        let key = fold(&row.text);
+        if !unique.iter().any(|seen| fold(&seen.text) == key) {
+            unique.push(row);
+        }
+    }
+    unique
+}
+
+/// Vero se la pagina aperta è proprio quella della playlist chiesta: il nome
+/// compare nell'intestazione (a sinistra e in alto, non nella barra laterale)
+/// e vicino c'è l'etichetta «Playlist».
+#[allow(dead_code)]
+fn playlist_page_matches(
+    name: &str,
+    lines: &[OcrLine],
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> bool {
+    let x_min = left + width * 8 / 100;
+    let x_max = left + width * 72 / 100;
+    let title = lines.iter().find(|line| {
+        let cx = (line.x1 + line.x2) / 2;
+        let cy = (line.y1 + line.y2) / 2;
+        line.x1 >= x_min
+            && cx < x_max
+            && cy > top + height * 10 / 100
+            && cy < top + height * 60 / 100
+            && line_matches_playlist_name(name, &line.text)
+    });
+    let Some(title) = title else {
+        return false;
+    };
+    lines.iter().any(|line| {
+        line.x1 >= x_min
+            && line.x1 < x_max
+            && line.y2 <= title.y2 + 12
+            && line.y1 >= title.y1 - 170
+            && fold(&line.text)
+                .split_whitespace()
+                .any(|word| word == "playlist")
+    })
+}
+
 // ---------------------------------------------------------------- Windows
 
 #[cfg(windows)]
@@ -973,9 +1121,9 @@ mod win {
     use std::sync::Mutex;
 
     use super::{
-        base_name, display_name, drop_preview_lines, fold, name_score, name_tokens, pause,
-        play_button_line, spotify_playback, stop_requested, stopped_message, strip_article,
-        Action, OcrLine, PlaybackState,
+        base_name, display_name, drop_preview_lines, fold, name_score, pause,
+        play_button_line, playlist_page_matches, playlist_rows, spotify_playback, stop_requested,
+        stopped_message, strip_article, Action, OcrLine, PlaybackState, PlaylistRow,
     };
     use std::path::Path;
 
@@ -985,6 +1133,7 @@ mod win {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
     const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 
     type Hwnd = *mut c_void;
     type Handle = *mut c_void;
@@ -1443,11 +1592,11 @@ mod win {
     // ------------------------------------------------------------ app e finestre
 
     /// Pulsante grande «Play» della pagina playlist, in millesimi del
-    /// rettangolo della finestra Spotify (98‰ da sinistra, 395‰ dall'alto).
-    /// Si somma sempre al rettangolo vero della finestra, quindi funziona
-    /// anche se è spostata o ridimensionata.
-    const PLAY_BUTTON_X_PER_MILLE: i32 = 98;
-    const PLAY_BUTTON_Y_PER_MILLE: i32 = 395;
+    /// rettangolo della finestra Spotify (100‰ da sinistra, 419‰ dall'alto:
+    /// centro misurato del pulsante verde). Si usa solo come ultimo ripiego,
+    /// dopo il controllo del nome della pagina.
+    const PLAY_BUTTON_X_PER_MILLE: i32 = 100;
+    const PLAY_BUTTON_Y_PER_MILLE: i32 = 419;
 
     fn play_playlist(name: &str, config_path: &Path, started: u128) -> Result<String, String> {
         let name = name.trim();
@@ -1476,69 +1625,110 @@ mod win {
             bring_to_front(hwnd);
             pause(0.3, config_path, started)?;
         }
-        // 2. Cerca la playlist e apri il primo risultato.
+        // 2. Cerca la playlist: Ctrl+K, incolla il nome e aspetta i risultati.
         press_keys("ctrl+k", config_path, started)?;
         pause(0.5, config_path, started)?;
         paste(name, config_path, started)?;
-        pause(0.4, config_path, started)?;
-        press_keys("enter", config_path, started)?;
-        pause(1.6, config_path, started)?;
-        press_keys("enter", config_path, started)?;
-        pause(2.0, config_path, started)?;
-        // 3. Controlla che la pagina aperta sia proprio quella playlist.
-        let Some(rect) = hwnd_rect(hwnd) else {
-            return Err("Finestra di Spotify non trovata dopo la ricerca.".to_owned());
-        };
-        let width = (rect.right - rect.left).max(1);
-        let height = (rect.bottom - rect.top).max(1);
-        if width < 300 || height < 200 || rect.left < -10000 {
-            // La finestra si è ridotta a icona: prova a riprenderla.
-            if let Ok(Some(other)) = app_window("spotify.exe", 1.0, config_path, started) {
-                hwnd = other;
-                bring_to_front(hwnd);
+        pause(1.4, config_path, started)?;
+        // 3. Legge l'elenco dei risultati, sceglie la riga con il nome giusto
+        //    (non la prima a caso), la apre e controlla la pagina.
+        let mut tried_rows: Vec<String> = Vec::new();
+        let mut opened_page: Option<(Rect, Vec<OcrLine>)> = None;
+        'search: for scan in 0..3 {
+            let Some(first) = hwnd_rect(hwnd) else {
+                return Err("Finestra di Spotify non trovata dopo la ricerca.".to_owned());
+            };
+            let first_width = (first.right - first.left).max(1);
+            let first_height = (first.bottom - first.top).max(1);
+            if first_width < 300 || first_height < 200 || first.left < -10000 {
+                // La finestra si è ridotta a icona: prova a riprenderla.
+                if let Ok(Some(other)) = app_window("spotify.exe", 1.0, config_path, started) {
+                    hwnd = other;
+                    bring_to_front(hwnd);
+                    pause(0.8, config_path, started)?;
+                }
+            }
+            let Some(rect) = hwnd_rect(hwnd) else {
+                return Err("Finestra di Spotify non trovata dopo la ricerca.".to_owned());
+            };
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+            if width < 300 || height < 200 || rect.left < -10000 {
+                continue;
+            }
+            let lines = ocr_lines(rect.left, rect.top, width, height, config_path, started)?;
+            let rows = playlist_rows(name, &lines, rect.left, rect.top, width, height);
+            let pending: Vec<PlaylistRow> = rows
+                .into_iter()
+                .filter(|row| !tried_rows.contains(&fold(&row.text)))
+                .collect();
+            if pending.is_empty() {
+                if scan == 2 {
+                    break;
+                }
+                // La riga giusta non è visibile: scorri l'elenco dei risultati.
+                unsafe {
+                    SetCursorPos(
+                        rect.left + width * 48 / 100,
+                        rect.top + height * 55 / 100,
+                    );
+                }
+                pause(0.15, config_path, started)?;
+                unsafe {
+                    mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (-120 * 4i32) as u32, 0);
+                }
                 pause(0.8, config_path, started)?;
+                continue;
             }
-        }
-        let Some(rect) = hwnd_rect(hwnd) else {
-            return Err("Finestra di Spotify non trovata dopo la ricerca.".to_owned());
-        };
-        let width = (rect.right - rect.left).max(1);
-        let height = (rect.bottom - rect.top).max(1);
-        // Le parole con almeno due lettere (l'OCR può leggere «1v1» come «ivi»).
-        let mut lines = Vec::new();
-        for attempt in 0..2 {
-            lines = ocr_lines(rect.left, rect.top, width, height, config_path, started)?;
-            let screen = fold(
-                &lines
-                    .iter()
-                    .map(|line| line.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            let mut wanted = 0usize;
-            let mut found = 0usize;
-            for token in name_tokens(name) {
-                let letters = token.chars().filter(|ch| ch.is_alphabetic()).count();
-                if token.chars().count() < 3 || letters < 2 {
-                    continue;
+            for row in pending {
+                tried_rows.push(fold(&row.text));
+                click_at(row.x, row.y, config_path, started)?;
+                pause(2.2, config_path, started)?;
+                let mut ok = false;
+                for check in 0..2 {
+                    if check == 1 {
+                        pause(0.7, config_path, started)?;
+                    }
+                    let Some(page_rect) = hwnd_rect(hwnd) else { break };
+                    let w = (page_rect.right - page_rect.left).max(1);
+                    let h = (page_rect.bottom - page_rect.top).max(1);
+                    let page =
+                        ocr_lines(page_rect.left, page_rect.top, w, h, config_path, started)?;
+                    if playlist_page_matches(name, &page, page_rect.left, page_rect.top, w, h) {
+                        opened_page = Some((page_rect, page));
+                        ok = true;
+                        break;
+                    }
                 }
-                wanted += 1;
-                if screen.contains(&token) {
-                    found += 1;
+                if ok {
+                    break 'search;
                 }
-            }
-            if wanted == 0 || found == wanted {
+                // Pagina sbagliata: torna ai risultati con una nuova ricerca e
+                // prova un'altra riga, se c'è.
+                press_keys("ctrl+k", config_path, started)?;
+                pause(0.5, config_path, started)?;
+                press_keys("ctrl+a", config_path, started)?;
+                pause(0.1, config_path, started)?;
+                paste(name, config_path, started)?;
+                pause(1.4, config_path, started)?;
                 break;
             }
-            if attempt == 1 {
+        }
+        let Some((rect, lines)) = opened_page else {
+            if tried_rows.is_empty() {
                 return Err(format!(
                     "Playlist «{name}» non trovata su Spotify: controlla il nome."
                 ));
             }
-            pause(0.6, config_path, started)?;
-        }
+            return Err(format!(
+                "Ho trovato «{name}» nella ricerca, ma la pagina aperta non è quella playlist: nessuna azione avviata."
+            ));
+        };
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
         // 4. Clic sul pulsante di riproduzione: prima il pulsante trovato
-        //    dall'OCR («Riproduci»/«Play»), poi la posizione proporzionale.
+        //    dall'OCR («Riproduci»/«Play»); solo se non c'è, e dopo aver
+        //    controllato il nome della pagina, la posizione nella finestra.
         let click = match play_button_line(&lines) {
             Some(point) => point,
             None => {
@@ -2434,6 +2624,105 @@ mod tests {
         assert_eq!(spotify_playback(paused, true), PlaybackState::NotPlaying);
         assert_eq!(spotify_playback("{}", true), PlaybackState::NotPlaying);
         assert_eq!(spotify_playback("non json", true), PlaybackState::NotPlaying);
+    }
+
+    #[test]
+    fn playlist_row_is_picked_by_name() {
+        let line = |x1: i32, y1: i32, x2: i32, y2: i32, text: &str| OcrLine {
+            x1,
+            y1,
+            x2,
+            y2,
+            text: text.to_owned(),
+        };
+        let (left, top, width, height) = (977, 212, 1585, 1112);
+        // La barra di ricerca in alto riporta il nome, ma non è una riga.
+        // Prima c'è «Daily Mix 1», poi la playlist giusta con il badge.
+        let lines = vec![
+            line(1396, 357, 2170, 380, "Q 1v1 gay fight"),
+            line(1124, 730, 1336, 760, "Daily Mix 1"),
+            line(1460, 421, 1502, 434, "Naviga"),
+            line(1460, 548, 1638, 564, "Gay versions of songs"),
+            line(1460, 475, 1560, 491, "1v1 gay fight"),
+            line(1461, 500, 1494, 511, "Luna e Franz"),
+            line(2068, 488, 2118, 502, "Playlist"),
+        ];
+        let rows = playlist_rows("1v1 gay fight", &lines, left, top, width, height);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].x, 1510);
+        assert_eq!(rows[0].y, 483);
+        assert!(rows[0].playlist_badge);
+        // Maiuscole, spazi in più e «1v1» letto «IVI» dall'OCR vanno bene.
+        for title in ["1V1   GAY   Fight", "  IVI gay fight  "] {
+            let lines = vec![
+                line(1460, 475, 1560, 491, title),
+                line(2068, 488, 2118, 502, "Playlist"),
+            ];
+            let rows = playlist_rows("1v1 gay fight", &lines, left, top, width, height);
+            assert_eq!(rows.len(), 1, "{title}");
+            assert_eq!((rows[0].x, rows[0].y), (1510, 483), "{title}");
+        }
+        // Una canzone con lo stesso nome non ha il badge: viene dopo la playlist.
+        let lines = vec![
+            line(1460, 400, 1560, 416, "1v1 gay fight"),
+            line(2070, 405, 2118, 419, "Brano"),
+            line(1460, 475, 1560, 491, "1v1 gay fight"),
+            line(2068, 488, 2118, 502, "Playlist"),
+        ];
+        let rows = playlist_rows("1v1 gay fight", &lines, left, top, width, height);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].y, 483);
+        // Nessuna riga con il nome chiesto: niente da aprire.
+        let lines = vec![
+            line(1460, 475, 1560, 491, "Daily Mix 1"),
+            line(1460, 548, 1638, 564, "Gay versions of songs"),
+            line(2068, 560, 2118, 574, "Playlist"),
+        ];
+        assert!(playlist_rows("1v1 gay fight", &lines, left, top, width, height).is_empty());
+    }
+
+    #[test]
+    fn playlist_page_must_show_the_right_playlist() {
+        let line = |x1: i32, y1: i32, x2: i32, y2: i32, text: &str| OcrLine {
+            x1,
+            y1,
+            x2,
+            y2,
+            text: text.to_owned(),
+        };
+        let (left, top, width, height) = (977, 212, 1585, 1112);
+        // Pagina giusta: intestazione «Playlist pubblica» e nome in grande.
+        let page = vec![
+            line(1385, 387, 1501, 401, "Playlist pubblica"),
+            line(1385, 425, 1992, 530, "1v1 gay fight"),
+            line(1384, 543, 1478, 554, "gayayayayay"),
+        ];
+        assert!(playlist_page_matches("1v1 gay fight", &page, left, top, width, height));
+        // L'OCR legge «1v1» come «IVI»: va bene lo stesso.
+        let page = vec![
+            line(1385, 387, 1501, 401, "Playlist pubblica"),
+            line(1385, 425, 1992, 530, "IVI gay fight"),
+        ];
+        assert!(playlist_page_matches("1v1 gay fight", &page, left, top, width, height));
+        // Pagina di un'altra playlist: niente da fare.
+        let page = vec![
+            line(1385, 387, 1501, 401, "Playlist pubblica"),
+            line(1385, 425, 1992, 530, "Daily Mix 1"),
+        ];
+        assert!(!playlist_page_matches("1v1 gay fight", &page, left, top, width, height));
+        // Canzone con lo stesso nome: non c'è l'etichetta «Playlist».
+        let page = vec![
+            line(1385, 387, 1501, 401, "Brano"),
+            line(1385, 425, 1992, 530, "1v1 gay fight"),
+        ];
+        assert!(!playlist_page_matches("1v1 gay fight", &page, left, top, width, height));
+        // Il nome compare solo nella barra laterale a destra: non basta.
+        let page = vec![
+            line(2220, 230, 2420, 250, "1v1 gay fight"),
+            line(1385, 387, 1501, 401, "Playlist pubblica"),
+            line(1385, 425, 1992, 530, "Daily Mix 1"),
+        ];
+        assert!(!playlist_page_matches("1v1 gay fight", &page, left, top, width, height));
     }
 
     #[test]

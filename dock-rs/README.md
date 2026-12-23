@@ -443,14 +443,15 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Novantadue test coprono la parte senza interfaccia: indirizzi di `/power` e
+Novantaquattro test coprono la parte senza interfaccia: indirizzi di `/power` e
 permesso del pannello impostazioni, lettura del file di
 configurazione (compresi microfono e sensibilità della voce, `voice.enabled`,
 `nokk.desktop`, i livelli di soglia, il ritorno al microfono predefinito
 quando quello scelto non c'è e il riconoscimento di «hey nokk» anche come
 «nock»), controllo del desktop locale (spento/chiedi/acceso, arresto «Ferma»,
 log breve, parse dei comandi, articoli italiani davanti alle app, playlist Spotify
-(pulsante «Riproduci» trovato con OCR e conferma che il lettore sia Spotify), nomi
+(riga dei risultati scelta per nome, controllo della pagina aperta, pulsante
+«Riproduci» trovato con OCR e conferma che il lettore sia Spotify), nomi
 dei contatti), nessun `desktop_mode`
 nella richiesta di chat, chiusura a 10
 secondi sospesa mentre si scrive, risposta diretta senza job, polling fino a
