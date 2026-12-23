@@ -32,6 +32,7 @@ mod sys {
     pub const WM_NCCALCSIZE: u32 = 0x0083;
     pub const RGN_OR: i32 = 2;
     pub const WM_HOTKEY: u32 = 0x0312;
+    pub const PM_REMOVE: u32 = 0x0001;
     pub const MOD_ALT: u32 = 0x0001;
     pub const MOD_CONTROL: u32 = 0x0002;
     pub const MOD_NOREPEAT: u32 = 0x4000;
@@ -107,6 +108,14 @@ mod sys {
         pub fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
         pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
         pub fn RegisterHotKey(hwnd: *mut c_void, id: i32, modifiers: u32, key: u32) -> i32;
+        pub fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+        pub fn PeekMessageW(
+            msg: *mut Msg,
+            hwnd: *mut c_void,
+            filter_min: u32,
+            filter_max: u32,
+            remove: u32,
+        ) -> i32;
         pub fn GetMessageW(
             msg: *mut Msg,
             hwnd: *mut c_void,
@@ -558,30 +567,59 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// Ctrl+Alt+Spazio apre il pannello vocale, da qualunque programma.
+/// Vero quando la scorciatoia del launcher è cambiata nelle impostazioni.
+static HOTKEY_RELOAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Chiede al thread della scorciatoia di registrare di nuovo i tasti.
+pub fn reload_hotkey() {
+    HOTKEY_RELOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Scorciatoia globale (launcher.hotkey, Ctrl+Alt+Spazio di base): apre il
+/// launcher se è chiuso e lo chiude se è già aperto.
 #[cfg(windows)]
-pub fn spawn_quick_ask() {
+pub fn spawn_launcher_hotkey() {
     std::thread::spawn(|| unsafe {
-        let modifiers = sys::MOD_CONTROL | sys::MOD_ALT | sys::MOD_NOREPEAT;
-        if sys::RegisterHotKey(std::ptr::null_mut(), 1, modifiers, sys::VK_SPACE) == 0 {
-            // Un'altra applicazione tiene la combinazione: pazienza.
-            return;
-        }
-        let mut message: sys::Msg = std::mem::zeroed();
-        while sys::GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-            if message.message != sys::WM_HOTKEY {
-                continue;
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                let mut command = std::process::Command::new(exe);
-                command.arg("--ask-window").arg("--voice");
-                // Niente finestra di console che lampeggia.
-                {
-                    use std::os::windows::process::CommandExt;
-                    command.creation_flags(0x0800_0000);
+        let mut registered = false;
+        loop {
+            if registered || HOTKEY_RELOAD.swap(false, Ordering::Relaxed) {
+                if registered {
+                    sys::UnregisterHotKey(std::ptr::null_mut(), 1);
+                    registered = false;
                 }
-                let _ = command.spawn();
+                let path = crate::api::config_path();
+                let hotkey = crate::launcher::hotkey_from_file(&path);
+                if let Some((mods, vk)) = crate::launcher::parse_hotkey(&hotkey) {
+                    if sys::RegisterHotKey(
+                        std::ptr::null_mut(),
+                        1,
+                        mods | sys::MOD_NOREPEAT,
+                        vk,
+                    ) != 0
+                    {
+                        registered = true;
+                    }
+                }
             }
+            let mut message: sys::Msg = std::mem::zeroed();
+            while sys::PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, sys::PM_REMOVE) > 0 {
+                if message.message != sys::WM_HOTKEY {
+                    continue;
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut command = std::process::Command::new(exe);
+                    command.arg("--launcher").arg("--toggle");
+                    // Niente finestra di console che lampeggia.
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x0800_0000);
+                    }
+                    let _ = command.spawn();
+                }
+            }
+            let _ = sys::GetMessageW;
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     });
 }
@@ -1014,7 +1052,7 @@ pub fn small_initial_position(
 
 /// La scorciatoia globale per ora esiste solo su Windows.
 #[cfg(not(windows))]
-pub fn spawn_quick_ask() {}
+pub fn spawn_launcher_hotkey() {}
 
 #[cfg(test)]
 mod tests {

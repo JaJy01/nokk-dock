@@ -1,8 +1,8 @@
 # Dock di NOKK — Rust
 
-La barra in stile notch e la finestra «Chiedi a NOKK», scritte in Rust con
-`egui`/`eframe`, senza Python: leggono `dock.json`, interrogano l'API di NOKK e
-disegnano tutto da sole.
+La barra in stile notch, il launcher in stile Raycast e la finestra «Chiedi a
+NOKK», scritti in Rust con `egui`/`eframe`, senza Python: leggono `dock.json`,
+interrogano l'API di NOKK e disegnano tutto da sole.
 
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
@@ -176,6 +176,7 @@ Opzioni della riga di comando:
 | `--capture` | — | apre la finestra con lo schermo già catturato e allegato |
 | `--config` | percorso | usa un `dock.json` diverso da quello di sistema |
 | `--opaque` | — | finestra senza trasparenza: serve su server senza compositor (Xvfb) |
+| `--launcher` | — | apre solo il launcher in stile Raycast (con `--toggle` lo chiude se è già aperto) |
 
 Esempio: `cargo run --release -- --ask-window --image shot.png --question "Che vedi?" --ask`
 
@@ -223,9 +224,10 @@ fotogramma era la causa degli scatti su Windows.
   di nuovo ogni 2 secondi (`DWMWA_BORDER_COLOR` = nessun colore): winit lo
   rimette solo quando cambia attivazione o tema, e chiederlo a DWM a ogni
   fotogramma faceva scattare le animazioni.
-- **Ctrl+Alt+Spazio** apre la finestra delle domande da qualunque programma
-  (scorciatoia globale registrata all'avvio; se un altro programma la occupa il
-  dock continua senza).
+- La scorciatoia globale del **launcher** (di base **Ctrl+Alt+Spazio**,
+  modificabile in Impostazioni → Launcher) apre e chiude il launcher da
+  qualunque programma; se un altro programma la occupa il dock continua senza.
+  La tray continua ad aprire «Chiedi a NOKK».
 
 L'**ingranaggio** in fondo al rail apre le impostazioni (sotto).
 
@@ -244,6 +246,52 @@ Le icone (nota, sole, luna, nuvola, pioggia, neve, lampo, nebbia, batteria,
 appunti, NOKK) sono disegnate con le forme di `egui`: niente file, niente font
 di icone, quindi non c'è rischio di glifi mancanti sui sistemi senza font giusti.
 
+## Launcher in stile Raycast
+
+La scorciatoia globale (di base **Ctrl+Alt+Spazio**, modificabile in Impostazioni
+→ Launcher) apre il launcher al posto della vecchia finestra vocale: un secondo
+tocco la apre se è chiusa e la chiude se è aperta. È una finestra senza cornice,
+centrata in alto (circa 20% dall'alto), larga 720 px (regolabile), scura e
+arrotondata con ombra, con il campo di ricerca in cima, i risultati raggruppati
+per sezione e in fondo i tasti **Invio Esegui**, **Tab Azioni**, **Esc Chiudi**.
+Si apre in primo piano con il cursore nella ricerca, si chiude con Esc o con un
+clic fuori, si può trascinare; la barra notch/dock, le sue schede e la tray
+restano come prima.
+
+| Tasto | Cosa fa |
+| --- | --- |
+| Frecce su/giù | cambiano il comando (o l'azione) scelto |
+| Invio | esegue il comando scelto; per spegnimento, riavvio e conferme chiede una seconda Invio |
+| Tab o Ctrl+Invio | apre il pannello azioni del comando scelto (Copia, Apri cartella, Esegui come amministratore, azioni secondarie); Tab o Esc torna ai risultati |
+| Esc | chiude prima le azioni, poi il launcher |
+
+La ricerca è **fuzzy** su titolo, sottotitolo e parole chiave: evidenzia le
+lettere trovate, ordina per qualità del match più uso recente (gli id usati
+stanno in `launcher.recent` di `dock.json`) e mostra al massimo 12 risultati in
+sezioni. I comandi stanno in un registro generico (`src/launcher.rs`: id, titolo,
+sottotitolo, icona, categoria, parole chiave, azione, azioni secondarie), così
+se ne aggiungono senza toccare l'interfaccia.
+
+Comandi del primo giro:
+
+- **Chiedi a NOKK**: apre la chat di sempre; con «chiedi <testo>» la precompila.
+- **App del menu Start**: le scorciatoie `.lnk` di Windows si leggono all'avvio e
+  si mettono in cache in `launcher-apps.json`; Invio le lancia, nel pannello
+  azioni c'è «Apri cartella» e «Esegui come amministratore».
+- **Ricerca web**: Google, YouTube, Wikipedia, GitHub con «g», «yt», «wiki»,
+  «gh», «google», «youtube»… oppure «cerca su google <testo>»; con testo libero
+  il launcher propone anche «Cerca su Google» e «Chiedi a NOKK».
+- **Calcolatrice**: «12*(3+4)» mostra 84 e Invio copia il risultato; il parser
+  è scritto a mano (nessun eval di script) e rifiuta input strani.
+- **Sistema**: blocca schermo, sospendi, spegni, riavvia (spegnimento e riavvio
+  chiedono conferma), Gestione attività, Impostazioni Windows, cattura schermo.
+- **Musica**: play/pausa, successivo, precedente, apri Spotify e «riproduci la
+  playlist <nome> su spotify» con la logica del controllo del desktop.
+- **Appunti**: mostra il testo copiato, Invio lo copia, nel pannello azioni
+  «Apri come testo» lo apre in un file temporaneo.
+- **Controllo del desktop** (se acceso in Impostazioni): leggi schermo (OCR),
+  apri Blocco note, elenca finestre, scrivi testo, ferma l'azione.
+
 ## Impostazioni
 
 L'ingranaggio in fondo al rail apre il pannello delle impostazioni: è un po'
@@ -259,6 +307,7 @@ subito e finisce in `dock.json`.
 | Voce | `voice.sensitivity` (levetta 1–10, 5 = normale) e `voice.mic` (microfono scelto, vuoto = predefinito del sistema); si salvano e si applicano subito a wake word e parlato. «Prova wake word» ascolta «hey nokk» (accetta anche il suono «nock»), mostra il livello del suono e l'esito; «Controlla livello» mostra se il microfono scelto riceve suono. Se il microfono salvato non c'è più si torna al predefinito senza errori |
 | Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
 | Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vive nella dock e funziona senza server NOKK: screenshot e OCR, mouse, tastiera, app, finestre e WhatsApp. Insieme ci sono il pulsante «Ferma» (arresto immediato) e l'elenco delle ultime azioni (`desktop-log.json`); vale subito, anche a finestra «Chiedi a NOKK» già aperta |
+| Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`; sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
 | Dimensioni | `theme.radius` e `layout.*`: angoli, larghezza e altezza della pillola e del pannello, margine trasparente |
@@ -343,6 +392,12 @@ configurazione del dock.
     "auto_hide": false,
     "notch": false
   },
+  "launcher": {
+    "hotkey": "Ctrl+Alt+Space",
+    "width": 720,
+    "animate": true,
+    "transparent": true
+  },
   "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk"]
 }
 ```
@@ -376,6 +431,11 @@ L'accento viene corretto da solo se non si legge: se è quasi dello stesso
 colore del pannello (per esempio nero su pannello nero) viene schiarito verso il
 colore del testo, e il testo sopra l'accento (la scheda scelta, il pulsante
 play) prende il colore — fra testo e sfondo — che contrasta di più.
+| `launcher.hotkey` | `Ctrl+Alt+Space` | scorciatoia globale che apre e chiude il launcher (serve almeno Ctrl, Alt o Shift più un tasto) |
+| `launcher.width` | `720` | larghezza della finestra del launcher, 520–980 |
+| `launcher.animate` | `true` | animazione di apertura del launcher |
+| `launcher.transparent` | `true` | finestra trasparente con angoli arrotondati e ombra: spenta, resta un rettangolo pieno |
+| `launcher.recent` | vuoto | id dei comandi usati di recente (massimo 12), scritti dal launcher per far salire i più usati |
 | `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`; `settings` non è elencabile) |
 
 Se il file manca o è corrotto si usano i default e la finestra mostra «Chiave API
@@ -428,6 +488,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | --- | --- |
 | `src/main.rs` | scelta fra barra e finestra di richiesta (`--ask-window`) |
 | `src/dock.rs` | barra: pillola compatta, pannello a schede, icone, tema |
+| `src/launcher.rs` | launcher in stile Raycast: fuzzy, registro comandi, calcolatrice, app Start Menu, comandi di sistema, azioni con Tab |
 | `src/data.rs` | snapshot periodico: musica, meteo, appunti, batteria, formati italiani |
 | `src/ask.rs` | finestra egui: barra della domanda, allegati, cattura, conversazione, footer |
 | `src/capture.rs` | cattura dello schermo con gli strumenti di sistema e riduzione dello scatto |
@@ -443,8 +504,12 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Novantadue test coprono la parte senza interfaccia: indirizzi di `/power` e
-permesso del pannello impostazioni, lettura del file di
+Centonove test coprono la parte senza interfaccia: indirizzi di `/power` e
+permesso del pannello impostazioni, launcher (fuzzy con ordine, punteggio ed
+evidenziazione; parsing di «chiedi», ricerca web, playlist e «apri app»;
+calcolatrice che accetta espressioni valide e rifiuta input strani; comandi di
+sistema isolati e provati anche per Windows; app `.lnk` con cache; recenti in
+`dock.json`; pannello azioni; scorciatoia), lettura del file di
 configurazione (compresi microfono e sensibilità della voce, `voice.enabled`,
 `nokk.desktop`, i livelli di soglia, il ritorno al microfono predefinito
 quando quello scelto non c'è e il riconoscimento di «hey nokk» anche come

@@ -1,0 +1,3459 @@
+//! Launcher in stile Raycast: finestra flottante in alto, ricerca fuzzy,
+//! registro comandi, azioni con Tab e integrazioni con dock e Windows.
+//!
+//! La logica (fuzzy, calcolatrice, comandi di sistema, registro) è separata
+//! dall'interfaccia e si prova con `cargo test` anche su Linux.
+
+use std::path::{Path, PathBuf};
+use std::process::Command as Process;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use egui::{Align2, Color32, CornerRadius, FontId, Rect, Stroke, Vec2};
+use serde_json::{json, Value};
+
+use crate::desktop::{self, DesktopMode};
+use crate::dock::Palette;
+
+pub const SECTION: &str = "launcher";
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
+pub const DEFAULT_WIDTH: f32 = 720.0;
+pub const MIN_WIDTH: f32 = 520.0;
+pub const MAX_WIDTH: f32 = 980.0;
+pub const WINDOW_HEIGHT: f32 = 520.0;
+pub const MAX_RESULTS: usize = 12;
+pub const RECENT_LIMIT: usize = 12;
+
+/// Tasti per `RegisterHotKey` di Windows.
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+
+// ---------------------------------------------------------------- configurazione
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherConfig {
+    pub hotkey: String,
+    pub width: f32,
+    pub animate: bool,
+    pub transparent: bool,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: DEFAULT_HOTKEY.to_owned(),
+            width: DEFAULT_WIDTH,
+            animate: true,
+            transparent: true,
+        }
+    }
+}
+
+impl LauncherConfig {
+    /// Legge `launcher` da `dock.json`; valori mancanti o non validi tornano ai default.
+    pub fn from_root(root: &Value) -> Self {
+        let section = root.get(SECTION);
+        let hotkey = section
+            .and_then(|value| value.get("hotkey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| parse_hotkey(value).is_some())
+            .unwrap_or(DEFAULT_HOTKEY)
+            .to_owned();
+        let width = section
+            .and_then(|value| value.get("width"))
+            .and_then(Value::as_f64)
+            .map(|value| (value as f32).clamp(MIN_WIDTH, MAX_WIDTH))
+            .unwrap_or(DEFAULT_WIDTH);
+        let animate = section
+            .and_then(|value| value.get("animate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let transparent = section
+            .and_then(|value| value.get("transparent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        Self {
+            hotkey,
+            width,
+            animate,
+            transparent,
+        }
+    }
+}
+
+pub fn read_config(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+pub fn write_config(path: &Path, root: &Value) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string_pretty(root) {
+        Ok(mut text) => {
+            text.push('\n');
+            std::fs::write(path, text).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hotkey_from_file(path: &Path) -> String {
+    LauncherConfig::from_root(&read_config(path)).hotkey
+}
+
+// ---------------------------------------------------------------- scorciatoia
+
+/// Trasforma «Ctrl+Alt+Space» in (modificatori, codice tasto) per Windows.
+/// Serve almeno un modificatore e un tasto valido.
+pub fn parse_hotkey(text: &str) -> Option<(u32, u32)> {
+    let mut mods = 0u32;
+    let mut key: Option<u32> = None;
+    let mut saw_key = false;
+    for raw in text.split('+') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            return None;
+        }
+        let modifier = match token.as_str() {
+            "ctrl" | "control" => Some(MOD_CONTROL),
+            "alt" => Some(MOD_ALT),
+            "shift" => Some(MOD_SHIFT),
+            "win" | "super" | "meta" => Some(MOD_WIN),
+            _ => None,
+        };
+        if let Some(flag) = modifier {
+            if saw_key || mods & flag != 0 {
+                return None;
+            }
+            mods |= flag;
+            continue;
+        }
+        if saw_key {
+            return None;
+        }
+        let code = match token.as_str() {
+            "space" => 0x20,
+            "enter" | "invio" => 0x0D,
+            "tab" => 0x09,
+            "esc" | "escape" => 0x1B,
+            "backspace" => 0x08,
+            "up" => 0x26,
+            "down" => 0x28,
+            "left" => 0x25,
+            "right" => 0x27,
+            "home" => 0x24,
+            "end" => 0x23,
+            _ if token.len() == 1 => {
+                let ch = token.chars().next().unwrap();
+                if ch.is_ascii_lowercase() {
+                    0x41 + (ch as u32 - 'a' as u32)
+                } else if ch.is_ascii_digit() {
+                    0x30 + (ch as u32 - '0' as u32)
+                } else {
+                    return None;
+                }
+            }
+            _ if token.starts_with('f') => {
+                let number: u32 = token[1..].parse().ok()?;
+                if (1..=24).contains(&number) {
+                    0x70 + number - 1
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        saw_key = true;
+        key = Some(code);
+    }
+    if mods == 0 {
+        return None;
+    }
+    key.map(|code| (mods, code))
+}
+
+/// Nome del tasto per `parse_hotkey`, dai tasti di egui.
+pub fn egui_key_name(key: egui::Key) -> Option<&'static str> {
+    use egui::Key::*;
+    Some(match key {
+        Space => "Space",
+        Enter => "Enter",
+        Tab => "Tab",
+        Escape => "Esc",
+        Backspace => "Backspace",
+        ArrowUp => "Up",
+        ArrowDown => "Down",
+        ArrowLeft => "Left",
+        ArrowRight => "Right",
+        Home => "Home",
+        End => "End",
+        A => "A",
+        B => "B",
+        C => "C",
+        D => "D",
+        E => "E",
+        F => "F",
+        G => "G",
+        H => "H",
+        I => "I",
+        J => "J",
+        K => "K",
+        L => "L",
+        M => "M",
+        N => "N",
+        O => "O",
+        P => "P",
+        Q => "Q",
+        R => "R",
+        S => "S",
+        T => "T",
+        U => "U",
+        V => "V",
+        W => "W",
+        X => "X",
+        Y => "Y",
+        Z => "Z",
+        Num0 => "0",
+        Num1 => "1",
+        Num2 => "2",
+        Num3 => "3",
+        Num4 => "4",
+        Num5 => "5",
+        Num6 => "6",
+        Num7 => "7",
+        Num8 => "8",
+        Num9 => "9",
+        F1 => "F1",
+        F2 => "F2",
+        F3 => "F3",
+        F4 => "F4",
+        F5 => "F5",
+        F6 => "F6",
+        F7 => "F7",
+        F8 => "F8",
+        F9 => "F9",
+        F10 => "F10",
+        F11 => "F11",
+        F12 => "F12",
+        _ => return None,
+    })
+}
+
+/// Scorciatoia dai tasti premuti nella scheda Impostazioni.
+pub fn hotkey_from_keys(key: egui::Key, mods: &egui::Modifiers) -> Option<String> {
+    if !(mods.ctrl || mods.alt || mods.shift) {
+        return None;
+    }
+    let name = egui_key_name(key)?;
+    let mut parts: Vec<&str> = Vec::new();
+    if mods.ctrl {
+        parts.push("Ctrl");
+    }
+    if mods.alt {
+        parts.push("Alt");
+    }
+    if mods.shift {
+        parts.push("Shift");
+    }
+    parts.push(name);
+    let text = parts.join("+");
+    parse_hotkey(&text).map(|_| text)
+}
+
+// ---------------------------------------------------------------- fuzzy
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuzzyHit {
+    pub score: f64,
+    /// Indici (in caratteri) delle lettere trovate nel testo originale.
+    pub positions: Vec<usize>,
+}
+
+/// Ricerca fuzzy: le lettere della ricerca devono comparire in ordine nel
+/// testo. Premia l'inizio, le iniziali di parola e le lettere consecutive.
+pub fn fuzzy_match(query: &str, text: &str) -> Option<FuzzyHit> {
+    let needle: Vec<char> = query
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let hay: Vec<char> = text.chars().collect();
+    if hay.is_empty() {
+        return None;
+    }
+    let lower: Vec<char> = hay
+        .iter()
+        .map(|ch| ch.to_lowercase().next().unwrap_or(*ch))
+        .collect();
+    let boundary = |index: usize| -> bool {
+        index == 0
+            || matches!(
+                lower[index - 1],
+                ' ' | '-' | '_' | '.' | '/' | '(' | '[' | ',' | ':' | '\\'
+            )
+    };
+    let mut positions: Vec<usize> = Vec::with_capacity(needle.len());
+    let mut cursor = 0usize;
+    for &ch in &needle {
+        let found = (cursor..lower.len()).find(|&index| lower[index] == ch)?;
+        positions.push(found);
+        cursor = found + 1;
+    }
+    let mut score = 0.0;
+    let exact = positions.len() == hay.len()
+        && positions.iter().enumerate().all(|(index, place)| index == *place);
+    if exact {
+        score += 40.0;
+    } else if positions[0] == 0 {
+        score += 12.0;
+    }
+    score -= (positions[0] as f64 * 0.15).min(6.0);
+    for (index, &place) in positions.iter().enumerate() {
+        score += 1.0;
+        if boundary(place) {
+            score += 4.0;
+        }
+        if index > 0 {
+            let gap = place - positions[index - 1] - 1;
+            if gap == 0 {
+                score += 3.0;
+            } else {
+                score -= (gap as f64 * 0.35).min(4.0);
+            }
+        }
+    }
+    Some(FuzzyHit {
+        score: score.max(0.5),
+        positions,
+    })
+}
+
+/// Divide il testo in pezzi evidenziati (lettere trovate) e non.
+pub fn highlight_runs(text: &str, positions: &[usize]) -> Vec<(String, bool)> {
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    for (index, ch) in text.chars().enumerate() {
+        let hit = positions.contains(&index);
+        match runs.last_mut() {
+            Some((run, last_hit)) if *last_hit == hit => run.push(ch),
+            _ => runs.push((ch.to_string(), hit)),
+        }
+    }
+    runs
+}
+
+/// Punteggio finale: qualità del match più il richiamo dei comandi recenti.
+pub fn rank_score(score: f64, recent_index: Option<usize>) -> f64 {
+    score
+        + match recent_index {
+            Some(index) => 4.0 / (1.0 + index as f64),
+            None => 0.0,
+        }
+}
+
+// ---------------------------------------------------------------- recenti
+
+pub fn recent_ids(root: &Value) -> Vec<String> {
+    let mut list: Vec<String> = root
+        .get(SECTION)
+        .and_then(|value| value.get("recent"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut unique: Vec<String> = Vec::new();
+    for id in list.drain(..) {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    unique.truncate(RECENT_LIMIT);
+    unique
+}
+
+/// Segna `id` come usato adesso: va in testa, senza doppioni, al massimo 12.
+pub fn push_recent(root: &mut Value, id: &str) {
+    if !root.is_object() {
+        *root = json!({});
+    }
+    if !root.get(SECTION).is_some_and(Value::is_object) {
+        root[SECTION] = json!({});
+    }
+    let mut list = recent_ids(root);
+    list.retain(|entry| entry != id);
+    list.insert(0, id.to_owned());
+    list.truncate(RECENT_LIMIT);
+    root[SECTION]["recent"] = json!(list);
+}
+
+// ---------------------------------------------------------------- testo della ricerca
+
+/// Testo dopo «chiedi» / «chiedi a NOKK»; vuoto se si vuole solo la chat.
+pub fn parse_ask(query: &str) -> Option<String> {
+    let raw = query.trim();
+    let lower = raw.to_lowercase();
+    for prefix in ["chiedi a nokk", "chiedi a nok", "chiedi", "domanda"] {
+        if lower == prefix {
+            return Some(String::new());
+        }
+        if lower.starts_with(&format!("{prefix} ")) || lower.starts_with(&format!("{prefix}:")) {
+            return Some(raw[prefix.len()..].trim_start_matches([' ', ':']).trim().to_owned());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebEngine {
+    Google,
+    YouTube,
+    Wikipedia,
+    GitHub,
+}
+
+impl WebEngine {
+    pub const ALL: [WebEngine; 4] = [
+        WebEngine::Google,
+        WebEngine::YouTube,
+        WebEngine::Wikipedia,
+        WebEngine::GitHub,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WebEngine::Google => "google",
+            WebEngine::YouTube => "youtube",
+            WebEngine::Wikipedia => "wikipedia",
+            WebEngine::GitHub => "github",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WebEngine::Google => "Google",
+            WebEngine::YouTube => "YouTube",
+            WebEngine::Wikipedia => "Wikipedia",
+            WebEngine::GitHub => "GitHub",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            WebEngine::Google => "G",
+            WebEngine::YouTube => "YT",
+            WebEngine::Wikipedia => "W",
+            WebEngine::GitHub => "GH",
+        }
+    }
+
+    pub fn home(self) -> &'static str {
+        match self {
+            WebEngine::Google => "https://www.google.com",
+            WebEngine::YouTube => "https://www.youtube.com",
+            WebEngine::Wikipedia => "https://it.wikipedia.org",
+            WebEngine::GitHub => "https://github.com",
+        }
+    }
+
+    pub fn keywords(self) -> Vec<String> {
+        let words: &[&str] = match self {
+            WebEngine::Google => &["google", "g", "cerca", "web", "ricerca", "internet"],
+            WebEngine::YouTube => &["youtube", "yt", "video", "cerca", "web"],
+            WebEngine::Wikipedia => &["wikipedia", "wiki", "enciclopedia", "cerca"],
+            WebEngine::GitHub => &["github", "gh", "codice", "repo", "cerca"],
+        };
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    pub fn url(self, query: &str) -> String {
+        let encoded = encode_query(query.trim());
+        match self {
+            WebEngine::Google => format!("https://www.google.com/search?q={encoded}"),
+            WebEngine::YouTube => {
+                format!("https://www.youtube.com/results?search_query={encoded}")
+            }
+            WebEngine::Wikipedia => {
+                format!("https://it.wikipedia.org/w/index.php?search={encoded}")
+            }
+            WebEngine::GitHub => format!("https://github.com/search?q={encoded}"),
+        }
+    }
+}
+
+/// Percent-encoding per i parametri delle ricerche web (spazio = `%20`).
+pub fn encode_query(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Riconosce «g google testo», «cerca su google testo», «yt gatti» e simili.
+pub fn parse_web(query: &str) -> Option<(WebEngine, String)> {
+    let raw = query.trim();
+    let lower = raw.to_lowercase();
+    let triggers: [(&str, WebEngine); 18] = [
+        ("cerca su wikipedia", WebEngine::Wikipedia),
+        ("cerca wikipedia", WebEngine::Wikipedia),
+        ("cerca su youtube", WebEngine::YouTube),
+        ("cerca youtube", WebEngine::YouTube),
+        ("cerca su google", WebEngine::Google),
+        ("cerca google", WebEngine::Google),
+        ("cerca su github", WebEngine::GitHub),
+        ("cerca github", WebEngine::GitHub),
+        ("youtube", WebEngine::YouTube),
+        ("wikipedia", WebEngine::Wikipedia),
+        ("google", WebEngine::Google),
+        ("github", WebEngine::GitHub),
+        ("wiki", WebEngine::Wikipedia),
+        ("yt", WebEngine::YouTube),
+        ("gh", WebEngine::GitHub),
+        ("g", WebEngine::Google),
+        ("w", WebEngine::Wikipedia),
+        ("cerca", WebEngine::Google),
+    ];
+    for (trigger, engine) in triggers {
+        if lower == trigger {
+            return Some((engine, String::new()));
+        }
+        if lower.starts_with(&format!("{trigger} ")) {
+            return Some((engine, raw[trigger.len()..].trim().to_owned()));
+        }
+    }
+    None
+}
+
+/// Nome della playlist da «riproduci la playlist X su spotify» o «playlist X».
+pub fn parse_playlist(query: &str) -> Option<String> {
+    let raw = query.trim();
+    let lower = raw.to_lowercase();
+    let stems = [
+        "riproduci la playlist",
+        "riproduci playlist",
+        "metti la playlist",
+        "metti playlist",
+        "avvia la playlist",
+        "avvia playlist",
+        "suona la playlist",
+        "suona playlist",
+        "play the playlist",
+        "play playlist",
+        "spotify playlist",
+        "playlist",
+    ];
+    for stem in stems {
+        if lower == stem {
+            return Some(String::new());
+        }
+        if lower.starts_with(&format!("{stem} ")) {
+            let mut name = raw[stem.len()..].trim();
+            let lower_name = name.to_lowercase();
+            for suffix in [" su spotify", " on spotify"] {
+                if lower_name.ends_with(suffix) {
+                    name = name[..name.len() - suffix.len()].trim_end();
+                    break;
+                }
+            }
+            let name = name
+                .trim_matches(|ch| {
+                    matches!(ch, '"' | '\u{201c}' | '\u{201d}' | '«' | '»' | '\'')
+                })
+                .trim();
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// Testo di filtro per le app: «apri chrome» o «app chrome» → «chrome».
+pub fn app_prefix(query: &str) -> Option<String> {
+    let raw = query.trim();
+    let lower = raw.to_lowercase();
+    for prefix in ["apri l'app ", "apri app ", "apri applicazione ", "apri ", "app ", "lancia ", "avvia "] {
+        if lower.starts_with(prefix) {
+            let rest = raw[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- calcolatrice
+
+/// Calcola un'espressione aritmetica senza eval di script.
+/// `None` se l'input non è un'espressione valida (lettere strane, divisione
+/// per zero, parentesi aperte…).
+pub fn calculate(input: &str) -> Option<f64> {
+    let chars: Vec<char> = input.trim().chars().collect();
+    if chars.is_empty() || !chars.iter().any(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let mut parser = CalcParser { chars, pos: 0 };
+    let value = parser.expr().ok()?;
+    parser.skip();
+    if parser.pos != parser.chars.len() || !value.is_finite() {
+        return None;
+    }
+    Some(value)
+}
+
+struct CalcParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl CalcParser {
+    fn skip(&mut self) {
+        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<char> {
+        self.skip();
+        self.chars.get(self.pos).copied()
+    }
+
+    fn take(&mut self) -> Option<char> {
+        self.skip();
+        let ch = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn expr(&mut self) -> Result<f64, ()> {
+        let mut value = self.term()?;
+        loop {
+            match self.peek() {
+                Some('+') => {
+                    self.pos += 1;
+                    value += self.term()?;
+                }
+                Some('-') | Some('\u{2212}') => {
+                    self.pos += 1;
+                    value -= self.term()?;
+                }
+                _ => break,
+            }
+        }
+        Ok(value)
+    }
+
+    fn term(&mut self) -> Result<f64, ()> {
+        let mut value = self.unary()?;
+        loop {
+            match self.peek() {
+                Some('*') | Some('\u{00d7}') | Some('\u{00b7}') => {
+                    self.pos += 1;
+                    value *= self.unary()?;
+                }
+                Some('/') | Some('\u{00f7}') => {
+                    self.pos += 1;
+                    let divisor = self.unary()?;
+                    if divisor == 0.0 {
+                        return Err(());
+                    }
+                    value /= divisor;
+                }
+                Some('%') => {
+                    self.pos += 1;
+                    let divisor = self.unary()?;
+                    if divisor == 0.0 {
+                        return Err(());
+                    }
+                    value %= divisor;
+                }
+                _ => break,
+            }
+        }
+        Ok(value)
+    }
+
+    fn unary(&mut self) -> Result<f64, ()> {
+        match self.peek() {
+            Some('+') => {
+                self.pos += 1;
+                self.unary()
+            }
+            Some('-') | Some('\u{2212}') => {
+                self.pos += 1;
+                Ok(-self.unary()?)
+            }
+            _ => self.power(),
+        }
+    }
+
+    fn power(&mut self) -> Result<f64, ()> {
+        let base = self.primary()?;
+        if self.peek() == Some('^') {
+            self.pos += 1;
+            let exponent = self.unary()?;
+            let result = base.powf(exponent);
+            if !result.is_finite() {
+                return Err(());
+            }
+            return Ok(result);
+        }
+        Ok(base)
+    }
+
+    fn primary(&mut self) -> Result<f64, ()> {
+        match self.take().ok_or(())? {
+            '(' => {
+                let value = self.expr()?;
+                if self.take() != Some(')') {
+                    return Err(());
+                }
+                Ok(value)
+            }
+            ch if ch.is_ascii_digit() || ch == '.' || ch == ',' => {
+                let mut text = String::new();
+                text.push(if ch == ',' { '.' } else { ch });
+                while let Some(next) = self.chars.get(self.pos).copied() {
+                    if next.is_ascii_digit() {
+                        text.push(next);
+                        self.pos += 1;
+                    } else if next == '.' || next == ',' {
+                        if text.contains('.') {
+                            return Err(());
+                        }
+                        text.push('.');
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                text.parse::<f64>().map_err(|_| ())
+            }
+            ch if ch.is_ascii_alphabetic() => {
+                let mut name = String::new();
+                name.push(ch);
+                while let Some(next) = self.chars.get(self.pos).copied() {
+                    if next.is_ascii_alphabetic() {
+                        name.push(next);
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let name = name.to_lowercase();
+                if name == "pi" {
+                    return Ok(std::f64::consts::PI);
+                }
+                let function = match name.as_str() {
+                    "sqrt" => (|x: f64| x.sqrt()) as fn(f64) -> f64,
+                    "abs" => |x: f64| x.abs(),
+                    "sin" => |x: f64| x.sin(),
+                    "cos" => |x: f64| x.cos(),
+                    "tan" => |x: f64| x.tan(),
+                    "ln" | "log" => |x: f64| x.ln(),
+                    _ => return Err(()),
+                };
+                if self.take() != Some('(') {
+                    return Err(());
+                }
+                let argument = self.expr()?;
+                if self.take() != Some(')') {
+                    return Err(());
+                }
+                let result = function(argument);
+                if !result.is_finite() {
+                    return Err(());
+                }
+                Ok(result)
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+/// Numero leggibile: intero quando è intero, altrimenti fino a 10 decimali.
+pub fn format_number(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let value = if value == 0.0 { 0.0 } else { value };
+    if (value - value.round()).abs() < 1e-9 && value.abs() < 1e15 {
+        return format!("{}", value.round() as i64);
+    }
+    let mut text = format!("{value:.10}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+// ---------------------------------------------------------------- app del menu Start
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppEntry {
+    pub name: String,
+    pub path: String,
+    pub folder: String,
+}
+
+fn app_to_json(app: &AppEntry) -> Value {
+    json!({"name": app.name, "path": app.path, "folder": app.folder})
+}
+
+fn app_from_json(value: &Value) -> Option<AppEntry> {
+    let name = value.get("name")?.as_str()?.trim();
+    let path = value.get("path")?.as_str()?.trim();
+    if name.is_empty() || path.is_empty() {
+        return None;
+    }
+    let folder = value
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            Path::new(path)
+                .parent()
+                .map(|parent| parent.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+    Some(AppEntry {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        folder,
+    })
+}
+
+pub fn apps_cache_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("launcher-apps.json")
+}
+
+pub fn load_apps_cache(path: &Path) -> Vec<AppEntry> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_array().cloned())
+        .map(|items| items.iter().filter_map(app_from_json).collect())
+        .unwrap_or_default()
+}
+
+pub fn save_apps_cache(path: &Path, apps: &[AppEntry]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let array: Vec<Value> = apps.iter().map(app_to_json).collect();
+    if let Ok(text) = serde_json::to_string_pretty(&Value::Array(array)) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Cartelle del menu Start di Windows (utente e comune).
+pub fn start_menu_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            dirs.push(
+                PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+    }
+    if let Ok(programdata) = std::env::var("ProgramData") {
+        if !programdata.trim().is_empty() {
+            dirs.push(
+                PathBuf::from(programdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+    }
+    dirs
+}
+
+/// Legge tutte le scorciatoie `.lnk` sotto le cartelle indicate, in ordine di
+/// nome e senza doppioni (vince la prima cartella, cioè quella dell'utente).
+pub fn scan_apps(dirs: &[PathBuf]) -> Vec<AppEntry> {
+    let mut found: Vec<AppEntry> = Vec::new();
+    for dir in dirs {
+        walk_apps(dir, &mut found);
+    }
+    found.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut unique: Vec<AppEntry> = Vec::new();
+    for app in found {
+        if !unique
+            .iter()
+            .any(|kept| kept.name.eq_ignore_ascii_case(&app.name))
+        {
+            unique.push(app);
+        }
+    }
+    unique
+}
+
+fn walk_apps(dir: &Path, out: &mut Vec<AppEntry>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_apps(&path, out);
+            continue;
+        }
+        let is_lnk = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+        if !is_lnk {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let folder = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_string())
+            .unwrap_or_default();
+        out.push(AppEntry {
+            name: name.to_owned(),
+            path: path.to_string_lossy().to_string(),
+            folder,
+        });
+    }
+}
+
+// ---------------------------------------------------------------- sistema
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+    Mac,
+}
+
+pub fn current_platform() -> Platform {
+    if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else {
+        Platform::Linux
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemAction {
+    Lock,
+    Sleep,
+    Shutdown,
+    Restart,
+    TaskManager,
+    Settings,
+    Screenshot,
+}
+
+impl SystemAction {
+    pub const ALL: [SystemAction; 7] = [
+        SystemAction::Lock,
+        SystemAction::Sleep,
+        SystemAction::Shutdown,
+        SystemAction::Restart,
+        SystemAction::TaskManager,
+        SystemAction::Settings,
+        SystemAction::Screenshot,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SystemAction::Lock => "lock",
+            SystemAction::Sleep => "sleep",
+            SystemAction::Shutdown => "shutdown",
+            SystemAction::Restart => "restart",
+            SystemAction::TaskManager => "task-manager",
+            SystemAction::Settings => "settings",
+            SystemAction::Screenshot => "screenshot",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SystemAction::Lock => "Blocca schermo",
+            SystemAction::Sleep => "Sospendi",
+            SystemAction::Shutdown => "Spegni il PC",
+            SystemAction::Restart => "Riavvia il PC",
+            SystemAction::TaskManager => "Apri Gestione attività",
+            SystemAction::Settings => "Apri Impostazioni Windows",
+            SystemAction::Screenshot => "Cattura schermo",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            SystemAction::Lock => "Blocca la sessione di Windows",
+            SystemAction::Sleep => "Mette il PC in sospensione",
+            SystemAction::Shutdown => "Spegne il computer (chiede conferma)",
+            SystemAction::Restart => "Riavvia il computer (chiede conferma)",
+            SystemAction::TaskManager => "Apre Task Manager",
+            SystemAction::Settings => "Apre l'app Impostazioni di Windows",
+            SystemAction::Screenshot => "Cattura tutti i monitor e salva lo scatto",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            SystemAction::Lock => "LK",
+            SystemAction::Sleep => "ZZ",
+            SystemAction::Shutdown => "OFF",
+            SystemAction::Restart => "RR",
+            SystemAction::TaskManager => "TM",
+            SystemAction::Settings => "IM",
+            SystemAction::Screenshot => "SC",
+        }
+    }
+
+    pub fn keywords(self) -> Vec<String> {
+        let words: &[&str] = match self {
+            SystemAction::Lock => &["blocca", "schermo", "lock", "blocco", "sessione"],
+            SystemAction::Sleep => &["sospendi", "sleep", "iberna", "pausa"],
+            SystemAction::Shutdown => &["spegni", "shutdown", "spegnimento", "chiudi pc"],
+            SystemAction::Restart => &["riavvia", "restart", "riavvio"],
+            SystemAction::TaskManager => &["gestione", "attivita", "task manager", "processi"],
+            SystemAction::Settings => &["impostazioni", "settings", "windows", "pannello"],
+            SystemAction::Screenshot => &["cattura", "schermo", "screenshot", "scatto", "foto"],
+        };
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// Spegnimento e riavvio chiedono sempre conferma.
+    pub fn needs_confirm(self) -> bool {
+        matches!(self, SystemAction::Shutdown | SystemAction::Restart)
+    }
+}
+
+/// Comando di sistema per la piattaforma richiesta: è una funzione pura, così
+/// si prova su Linux anche il ramo Windows.
+pub fn system_command(action: SystemAction, platform: Platform) -> Vec<String> {
+    let list: &[&str] = match (action, platform) {
+        (SystemAction::Lock, Platform::Windows) => &["rundll32.exe", "user32.dll,LockWorkStation"],
+        (SystemAction::Sleep, Platform::Windows) => {
+            &["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]
+        }
+        (SystemAction::Shutdown, Platform::Windows) => &["shutdown", "/s", "/t", "0"],
+        (SystemAction::Restart, Platform::Windows) => &["shutdown", "/r", "/t", "0"],
+        (SystemAction::TaskManager, Platform::Windows) => &["taskmgr"],
+        (SystemAction::Settings, Platform::Windows) => &["cmd", "/C", "start", "", "ms-settings:"],
+        (SystemAction::Lock, Platform::Linux) => &["loginctl", "lock-session"],
+        (SystemAction::Sleep, Platform::Linux) => &["systemctl", "suspend"],
+        (SystemAction::Shutdown, Platform::Linux) => &["systemctl", "poweroff"],
+        (SystemAction::Restart, Platform::Linux) => &["systemctl", "reboot"],
+        (SystemAction::TaskManager, Platform::Linux) => &["gnome-system-monitor"],
+        (SystemAction::Settings, Platform::Linux) => &["gnome-control-center"],
+        (SystemAction::Lock, Platform::Mac) => &["pmset", "displaysleepnow"],
+        (SystemAction::Sleep, Platform::Mac) => &["pmset", "sleepnow"],
+        (SystemAction::Shutdown, Platform::Mac) => &["osascript", "-e", "tell app \"System Events\" to shut down"],
+        (SystemAction::Restart, Platform::Mac) => &["osascript", "-e", "tell app \"System Events\" to restart"],
+        (SystemAction::TaskManager, Platform::Mac) => &["open", "-a", "Activity Monitor"],
+        (SystemAction::Settings, Platform::Mac) => &["open", "-a", "System Settings"],
+        (SystemAction::Screenshot, _) => &[],
+    };
+    list.iter().map(|part| (*part).to_owned()).collect()
+}
+
+/// Comando per aprire una scorciatoia del menu Start.
+pub fn app_launch_command(app: &AppEntry, platform: Platform) -> Vec<String> {
+    match platform {
+        Platform::Windows => vec![
+            "cmd".to_owned(),
+            "/C".to_owned(),
+            "start".to_owned(),
+            "".to_owned(),
+            app.path.clone(),
+        ],
+        Platform::Linux => vec!["xdg-open".to_owned(), app.path.clone()],
+        Platform::Mac => vec!["open".to_owned(), app.path.clone()],
+    }
+}
+
+/// Comando per aprire una URL con il programma predefinito.
+pub fn open_url_command(url: &str, platform: Platform) -> Vec<String> {
+    match platform {
+        Platform::Windows => vec![
+            "cmd".to_owned(),
+            "/C".to_owned(),
+            "start".to_owned(),
+            "".to_owned(),
+            url.to_owned(),
+        ],
+        Platform::Linux => vec!["xdg-open".to_owned(), url.to_owned()],
+        Platform::Mac => vec!["open".to_owned(), url.to_owned()],
+    }
+}
+
+/// Comando per aprire una cartella (o un file) con Esplora file.
+pub fn open_folder_command(folder: &str, platform: Platform) -> Vec<String> {
+    match platform {
+        Platform::Windows => vec!["explorer".to_owned(), folder.to_owned()],
+        Platform::Linux => vec!["xdg-open".to_owned(), folder.to_owned()],
+        Platform::Mac => vec!["open".to_owned(), folder.to_owned()],
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdminTarget {
+    Program { program: String, args: Vec<String> },
+}
+
+impl AdminTarget {
+    pub fn program(program: &str) -> Self {
+        AdminTarget::Program {
+            program: program.to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    pub fn command(command: &[String]) -> Option<Self> {
+        let (program, args) = command.split_first()?;
+        Some(AdminTarget::Program {
+            program: program.clone(),
+            args: args.to_vec(),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            AdminTarget::Program { program, args } => {
+                if args.is_empty() {
+                    program.clone()
+                } else {
+                    format!("{} {}", program, args.join(" "))
+                }
+            }
+        }
+    }
+}
+
+/// PowerShell che riavvia un programma con i permessi di amministratore.
+pub fn run_as_admin_command(target: &AdminTarget, platform: Platform) -> Vec<String> {
+    if platform != Platform::Windows {
+        return Vec::new();
+    }
+    let AdminTarget::Program { program, args } = target;
+    let quote = |value: &str| value.replace('\'', "''");
+    let script = if args.is_empty() {
+        format!(
+            "Start-Process -FilePath '{}' -Verb RunAs",
+            quote(program)
+        )
+    } else {
+        format!(
+            "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs",
+            quote(program),
+            quote(&args.join(" "))
+        )
+    };
+    vec![
+        "powershell".to_owned(),
+        "-NoProfile".to_owned(),
+        "-Command".to_owned(),
+        script,
+    ]
+}
+
+// ---------------------------------------------------------------- registro comandi
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CmdAction {
+    Ask { prompt: Option<String>, capture: bool },
+    OpenApp { entry: AppEntry },
+    OpenUrl { url: String },
+    Calc { result: String },
+    System(SystemAction),
+    Media(MediaAction),
+    CopyText { text: String },
+    Desktop { request: String },
+    OpenFolder { folder: String },
+    RunAsAdmin { target: AdminTarget },
+    OpenAsText { text: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Previous,
+    OpenSpotify,
+    PlayPlaylist { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecondaryAction {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub action: CmdAction,
+}
+
+/// Voce del registro comandi: basta aggiungerne una all'elenco per farla
+/// comparire nel launcher, senza toccare l'interfaccia.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub category: String,
+    pub keywords: Vec<String>,
+    pub action: CmdAction,
+    pub secondary: Vec<SecondaryAction>,
+    pub copy: Option<String>,
+    pub folder: Option<String>,
+    pub admin: Option<AdminTarget>,
+    pub needs_confirm: bool,
+}
+
+impl Command {
+    /// Trasforma la voce del registro in risultato, con evidenziazione e punteggio.
+    pub fn into_result(self, order: usize, recent: Option<usize>, query: &str) -> Option<ResultItem> {
+        let mut item = ResultItem {
+            id: self.id,
+            title: self.title,
+            subtitle: self.subtitle,
+            icon: self.icon,
+            category: self.category,
+            keywords: self.keywords,
+            action: self.action,
+            secondary: self.secondary,
+            copy: self.copy,
+            folder: self.folder,
+            admin: self.admin,
+            needs_confirm: self.needs_confirm,
+            title_hits: Vec::new(),
+            subtitle_hits: Vec::new(),
+            score: 0.0,
+            order,
+            recent,
+        };
+        if query.trim().is_empty() {
+            return Some(item);
+        }
+        let mut best = 0.0f64;
+        if let Some(hit) = fuzzy_match(query, &item.title) {
+            best = hit.score;
+            item.title_hits = hit.positions;
+        }
+        if let Some(hit) = fuzzy_match(query, &item.subtitle) {
+            let weighted = hit.score * 0.55;
+            if weighted > best {
+                best = weighted;
+                item.title_hits.clear();
+                item.subtitle_hits = hit.positions;
+            }
+        }
+        for keyword in &item.keywords {
+            if let Some(hit) = fuzzy_match(query, keyword) {
+                let weighted = hit.score * 0.7;
+                if weighted > best {
+                    best = weighted;
+                    item.title_hits.clear();
+                    item.subtitle_hits.clear();
+                }
+            }
+        }
+        if best <= 0.0 {
+            return None;
+        }
+        item.score = best;
+        Some(item)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub category: String,
+    pub keywords: Vec<String>,
+    pub action: CmdAction,
+    pub secondary: Vec<SecondaryAction>,
+    pub copy: Option<String>,
+    pub folder: Option<String>,
+    pub admin: Option<AdminTarget>,
+    pub needs_confirm: bool,
+    pub title_hits: Vec<usize>,
+    pub subtitle_hits: Vec<usize>,
+    pub score: f64,
+    pub order: usize,
+    pub recent: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct PanelAction {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub action: CmdAction,
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|word| (*word).to_owned()).collect()
+}
+
+fn one_line(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let kept: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
+fn preview(text: &str) -> String {
+    one_line(text, 44)
+}
+
+/// Comandi built-in del launcher: chiedi a NOKK, web, calcolatrice, musica,
+/// sistema, appunti e (se il controllo del desktop è acceso) desktop.
+pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
+    let mode = DesktopMode::from_root(root);
+    let mut out: Vec<Command> = Vec::new();
+    let mut push = |command: Command| out.push(command);
+
+    push(Command {
+        id: "ask".to_owned(),
+        title: "Chiedi a NOKK".to_owned(),
+        subtitle: "Apri la chat di NOKK".to_owned(),
+        icon: "N".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&["chiedi", "domanda", "chat", "nokk", "assistente", "ai", "aiuto"]),
+        action: CmdAction::Ask {
+            prompt: None,
+            capture: false,
+        },
+        secondary: vec![SecondaryAction {
+            id: "ask-capture".to_owned(),
+            title: "Chiedi con uno screenshot".to_owned(),
+            subtitle: "Apre la chat con lo schermo già allegato".to_owned(),
+            icon: "S".to_owned(),
+            action: CmdAction::Ask {
+                prompt: None,
+                capture: true,
+            },
+        }],
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+
+    for engine in WebEngine::ALL {
+        push(Command {
+            id: format!("web:{}", engine.key()),
+            title: engine.label().to_owned(),
+            subtitle: format!("Cerca sul web con {}", engine.label()),
+            icon: engine.icon().to_owned(),
+            category: "Web".to_owned(),
+            keywords: engine.keywords(),
+            action: CmdAction::OpenUrl {
+                url: engine.home().to_owned(),
+            },
+            secondary: vec![SecondaryAction {
+                id: "web-copy".to_owned(),
+                title: "Copia indirizzo".to_owned(),
+                subtitle: engine.home().to_owned(),
+                icon: "C".to_owned(),
+                action: CmdAction::CopyText {
+                    text: engine.home().to_owned(),
+                },
+            }],
+            copy: None,
+            folder: None,
+            admin: None,
+            needs_confirm: false,
+        });
+    }
+
+    push(Command {
+        id: "calc".to_owned(),
+        title: "Calcolatrice".to_owned(),
+        subtitle: "Scrivi un'espressione, per esempio 12*(3+4)".to_owned(),
+        icon: "=".to_owned(),
+        category: "Calcolo".to_owned(),
+        keywords: words(&["calcola", "calcolatrice", "calcolo", "matematica", "math", "espressione"]),
+        action: CmdAction::Calc {
+            result: String::new(),
+        },
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+
+    let media: [(&str, &str, &str, &str, &[&str], MediaAction); 5] = [
+        ("media:play", "Play / Pausa", "Musica: avvia o mette in pausa il brano", "PP", &["musica", "play", "pausa", "riproduci", "player", "brano"], MediaAction::PlayPause),
+        ("media:next", "Brano successivo", "Musica: passa al brano dopo", ">>", &["musica", "successivo", "next", "avanti", "brano", "canzone"], MediaAction::Next),
+        ("media:prev", "Brano precedente", "Musica: torna al brano prima", "<<", &["musica", "precedente", "previous", "indietro", "brano", "canzone"], MediaAction::Previous),
+        ("media:spotify", "Apri Spotify", "Apre l'app Spotify", "SP", &["spotify", "musica", "apri", "player"], MediaAction::OpenSpotify),
+        ("media:playlist", "Riproduci playlist su Spotify", "Scrivi «riproduci la playlist <nome> su spotify»", "PL", &["playlist", "spotify", "riproduci", "musica"], MediaAction::PlayPlaylist { name: String::new() }),
+    ];
+    for (id, title, subtitle, icon, keywords, action) in media {
+        push(Command {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+            icon: icon.to_owned(),
+            category: "Musica".to_owned(),
+            keywords: words(keywords),
+            action: CmdAction::Media(action),
+            secondary: Vec::new(),
+            copy: None,
+            folder: None,
+            admin: None,
+            needs_confirm: false,
+        });
+    }
+
+    for action in SystemAction::ALL {
+        let command = system_command(action, Platform::Windows);
+        let admin = if matches!(action, SystemAction::TaskManager | SystemAction::Settings) {
+            AdminTarget::command(&command)
+        } else {
+            None
+        };
+        push(Command {
+            id: format!("system:{}", action.id()),
+            title: action.title().to_owned(),
+            subtitle: action.subtitle().to_owned(),
+            icon: action.icon().to_owned(),
+            category: "Sistema".to_owned(),
+            keywords: action.keywords(),
+            action: CmdAction::System(action),
+            secondary: Vec::new(),
+            copy: None,
+            folder: None,
+            admin,
+            needs_confirm: action.needs_confirm(),
+        });
+    }
+
+    let clip = clipboard.unwrap_or("").trim().to_owned();
+    let has_clip = !clip.is_empty();
+    push(Command {
+        id: "clipboard".to_owned(),
+        title: "Appunti".to_owned(),
+        subtitle: if has_clip {
+            format!("«{}»", one_line(&clip, 90))
+        } else {
+            "Gli appunti sono vuoti".to_owned()
+        },
+        icon: "CL".to_owned(),
+        category: "Appunti".to_owned(),
+        keywords: words(&["appunti", "clipboard", "copia", "incolla", "testo"]),
+        action: CmdAction::CopyText {
+            text: clip.clone(),
+        },
+        secondary: if has_clip {
+            vec![SecondaryAction {
+                id: "clipboard-open".to_owned(),
+                title: "Apri come testo".to_owned(),
+                subtitle: "Apre il testo degli appunti in un file temporaneo".to_owned(),
+                icon: "T".to_owned(),
+                action: CmdAction::OpenAsText {
+                    text: clip.clone(),
+                },
+            }]
+        } else {
+            Vec::new()
+        },
+        copy: if has_clip { Some(clip.clone()) } else { None },
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+
+    if mode != DesktopMode::Off {
+        let confirm = mode == DesktopMode::Ask;
+        let desktop: [(&str, &str, &str, &str, &[&str], &str, bool); 4] = [
+            ("desktop:ocr", "Leggi lo schermo (OCR)", "Controllo del desktop: legge il testo sullo schermo", "OC", &["leggi", "schermo", "ocr", "desktop", "testo"], "leggi lo schermo", true),
+            ("desktop:notepad", "Apri Blocco note", "Controllo del desktop: apre Blocco note", "BN", &["blocco", "note", "notepad", "desktop", "apri"], "apri blocco note", true),
+            ("desktop:windows", "Elenca le finestre", "Controllo del desktop: elenca le finestre aperte", "FN", &["finestre", "desktop", "elenca", "aperte"], "elenca le finestre", true),
+            ("desktop:stop", "Ferma azione desktop", "Interrompe subito un'azione sul desktop", "ST", &["ferma", "stop", "desktop", "interrompi"], "ferma", false),
+        ];
+        for (id, title, subtitle, icon, keywords, request, ask) in desktop {
+            push(Command {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                subtitle: subtitle.to_owned(),
+                icon: icon.to_owned(),
+                category: "Desktop".to_owned(),
+                keywords: words(keywords),
+                action: CmdAction::Desktop {
+                    request: request.to_owned(),
+                },
+                secondary: Vec::new(),
+                copy: None,
+                folder: None,
+                admin: None,
+                needs_confirm: confirm && ask,
+            });
+        }
+    }
+
+    out
+}
+
+fn dynamic_item(
+    id: &str,
+    title: String,
+    subtitle: String,
+    icon: &str,
+    category: &str,
+    keywords: Vec<String>,
+    action: CmdAction,
+    copy: Option<String>,
+    order: usize,
+    score: f64,
+    recent: Option<usize>,
+) -> ResultItem {
+    ResultItem {
+        id: id.to_owned(),
+        title,
+        subtitle,
+        icon: icon.to_owned(),
+        category: category.to_owned(),
+        keywords,
+        action,
+        secondary: Vec::new(),
+        copy,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+        title_hits: Vec::new(),
+        subtitle_hits: Vec::new(),
+        score,
+        order,
+        recent,
+    }
+}
+
+/// Cerca fra i comandi built-in, le app e i comandi dinamici (calcolo, web,
+/// playlist, «chiedi»). Ordina per qualità del match più uso recente e
+/// raggruppa per sezione.
+pub fn build_results(
+    query: &str,
+    root: &Value,
+    apps: &[AppEntry],
+    clipboard: Option<&str>,
+) -> Vec<ResultItem> {
+    let raw = query.trim();
+    let recent = recent_ids(root);
+    let recent_index = |id: &str| recent.iter().position(|entry| entry == id);
+    let mode = DesktopMode::from_root(root);
+    let effective = app_prefix(raw).unwrap_or_else(|| raw.to_owned());
+    let mut items: Vec<ResultItem> = Vec::new();
+    let mut order = 0usize;
+
+    for command in builtin_commands(root, clipboard) {
+        let id = command.id.clone();
+        if let Some(item) = command.into_result(order, recent_index(&id), &effective) {
+            items.push(item);
+        }
+        order += 1;
+    }
+    for app in apps {
+        let id = format!("app:{}", app.path);
+        let icon = app
+            .name
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_owned());
+        let command = Command {
+            id: id.clone(),
+            title: app.name.clone(),
+            subtitle: "Applicazione".to_owned(),
+            icon,
+            category: "Applicazioni".to_owned(),
+            keywords: vec![app.name.clone()],
+            action: CmdAction::OpenApp {
+                entry: app.clone(),
+            },
+            secondary: Vec::new(),
+            copy: Some(app.name.clone()),
+            folder: Some(app.folder.clone()),
+            admin: Some(AdminTarget::program(&app.path)),
+            needs_confirm: false,
+        };
+        if let Some(item) = command.into_result(order, recent_index(&id), &effective) {
+            items.push(item);
+        }
+        order += 1;
+    }
+
+    let mut explicit_web = false;
+    let mut explicit_ask = false;
+    let mut is_expression = false;
+    let mut is_playlist = false;
+
+    if !raw.is_empty() {
+        if let Some(value) = calculate(raw) {
+            is_expression = true;
+            let result = format_number(value);
+            items.push(dynamic_item(
+                &format!("calc:{raw}"),
+                result.clone(),
+                format!("{raw} = {result} · Invio copia il risultato"),
+                "=",
+                "Calcolo",
+                words(&["calcola", "calcolatrice", "risultato"]),
+                CmdAction::Calc {
+                    result: result.clone(),
+                },
+                Some(result),
+                order,
+                1500.0,
+                None,
+            ));
+            order += 1;
+        }
+
+        if let Some(prompt) = parse_ask(raw) {
+            explicit_ask = true;
+            let subtitle = if prompt.is_empty() {
+                "Apri la chat di NOKK".to_owned()
+            } else {
+                format!("Chiedi a NOKK: «{}»", one_line(&prompt, 80))
+            };
+            items.push(dynamic_item(
+                &format!("ask:{}", prompt.to_lowercase()),
+                "Chiedi a NOKK".to_owned(),
+                subtitle,
+                "N",
+                "NOKK",
+                words(&["chiedi", "domanda", "chat", "nokk"]),
+                CmdAction::Ask {
+                    prompt: if prompt.is_empty() {
+                        None
+                    } else {
+                        Some(prompt.clone())
+                    },
+                    capture: false,
+                },
+                if prompt.is_empty() {
+                    None
+                } else {
+                    Some(prompt.clone())
+                },
+                order,
+                1400.0,
+                None,
+            ));
+            order += 1;
+        }
+
+        if let Some((engine, text)) = parse_web(raw) {
+            explicit_web = true;
+            if !text.is_empty() {
+                let url = engine.url(&text);
+                items.push(dynamic_item(
+                    &format!("web:{}:{}", engine.key(), text.to_lowercase()),
+                    format!("Cerca «{}» su {}", one_line(&text, 60), engine.label()),
+                    url.clone(),
+                    engine.icon(),
+                    "Web",
+                    engine.keywords(),
+                    CmdAction::OpenUrl { url: url.clone() },
+                    Some(url),
+                    order,
+                    1300.0,
+                    None,
+                ));
+                order += 1;
+            }
+        }
+
+        if let Some(name) = parse_playlist(raw) {
+            is_playlist = true;
+            if !name.is_empty() {
+                items.push(dynamic_item(
+                    &format!("playlist:{}", name.to_lowercase()),
+                    format!("Riproduci la playlist «{name}» su Spotify"),
+                    "Apre Spotify e avvia la playlist".to_owned(),
+                    "SP",
+                    "Musica",
+                    words(&["playlist", "spotify", "riproduci", "musica"]),
+                    CmdAction::Media(MediaAction::PlayPlaylist { name: name.clone() }),
+                    Some(name),
+                    order,
+                    1200.0,
+                    None,
+                ));
+                order += 1;
+            }
+        }
+
+        let lower = raw.to_lowercase();
+        if mode != DesktopMode::Off && lower.starts_with("scrivi ") {
+            let text = raw[7..].trim();
+            if !text.is_empty() {
+                items.push(dynamic_item(
+                    &format!("desktop:scrivi:{}", text.to_lowercase()),
+                    format!("Scrivi «{}» sul desktop", one_line(text, 50)),
+                    "Controllo del desktop: scrive il testo nella finestra attiva".to_owned(),
+                    "SC",
+                    "Desktop",
+                    words(&["scrivi", "desktop", "digita", "testo"]),
+                    CmdAction::Desktop {
+                        request: format!("scrivi: {text}"),
+                    },
+                    Some(text.to_owned()),
+                    order,
+                    1150.0,
+                    None,
+                ));
+                order += 1;
+            }
+        }
+
+        // Testo libero: suggerisce di chiederlo a NOKK o di cercarlo sul web.
+        if !is_expression
+            && !explicit_web
+            && !explicit_ask
+            && !is_playlist
+            && parse_playlist(raw).is_none()
+            && app_prefix(raw).is_none()
+        {
+            items.push(dynamic_item(
+                &format!("ask-suggest:{}", raw.to_lowercase()),
+                "Chiedi a NOKK".to_owned(),
+                format!("Chiedi a NOKK: «{}»", one_line(raw, 70)),
+                "N",
+                "NOKK",
+                words(&["chiedi", "nokk", "domanda"]),
+                CmdAction::Ask {
+                    prompt: Some(raw.to_owned()),
+                    capture: false,
+                },
+                Some(raw.to_owned()),
+                order,
+                0.5,
+                None,
+            ));
+            order += 1;
+            let url = WebEngine::Google.url(raw);
+            items.push(dynamic_item(
+                &format!("web-suggest:{}", raw.to_lowercase()),
+                format!("Cerca «{}» su Google", one_line(raw, 50)),
+                url.clone(),
+                WebEngine::Google.icon(),
+                "Web",
+                WebEngine::Google.keywords(),
+                CmdAction::OpenUrl { url: url.clone() },
+                Some(url),
+                order,
+                0.4,
+                None,
+            ));
+            order += 1;
+        }
+    }
+
+    items.sort_by(|a, b| {
+        let left = rank_score(a.score, a.recent);
+        let right = rank_score(b.score, b.recent);
+        right.total_cmp(&left).then_with(|| a.order.cmp(&b.order))
+    });
+    if raw.is_empty() {
+        // A vuoto si mostra un po' di ogni sezione: i comandi recenti in
+        // testa e al massimo due voci per categoria.
+        let mut picked: Vec<ResultItem> = Vec::new();
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for item in &items {
+            let count = match counts.iter_mut().find(|(name, _)| name == &item.category) {
+                Some((_, count)) => {
+                    *count += 1;
+                    *count
+                }
+                None => {
+                    counts.push((item.category.clone(), 1));
+                    1
+                }
+            };
+            if count <= 2 {
+                picked.push(item.clone());
+            }
+            if picked.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+        items = picked;
+    } else {
+        items.truncate(MAX_RESULTS);
+    }
+
+    let mut categories: Vec<String> = Vec::new();
+    for item in &items {
+        if !categories.contains(&item.category) {
+            categories.push(item.category.clone());
+        }
+    }
+    let mut grouped: Vec<ResultItem> = Vec::with_capacity(items.len());
+    for category in &categories {
+        for item in &items {
+            if &item.category == category {
+                grouped.push(item.clone());
+            }
+        }
+    }
+    grouped
+}
+
+/// Azioni del pannello Tab: secondarie del comando, Copia, Apri cartella ed
+/// Esegui come amministratore dove ha senso.
+pub fn panel_actions(item: &ResultItem) -> Vec<PanelAction> {
+    let mut list: Vec<PanelAction> = Vec::new();
+    for secondary in &item.secondary {
+        list.push(PanelAction {
+            id: secondary.id.clone(),
+            title: secondary.title.clone(),
+            subtitle: secondary.subtitle.clone(),
+            icon: secondary.icon.clone(),
+            action: secondary.action.clone(),
+        });
+    }
+    if let Some(text) = &item.copy {
+        list.push(PanelAction {
+            id: "copy".to_owned(),
+            title: "Copia".to_owned(),
+            subtitle: preview(text),
+            icon: "C".to_owned(),
+            action: CmdAction::CopyText { text: text.clone() },
+        });
+    }
+    if let Some(folder) = &item.folder {
+        list.push(PanelAction {
+            id: "folder".to_owned(),
+            title: "Apri cartella".to_owned(),
+            subtitle: folder.clone(),
+            icon: "D".to_owned(),
+            action: CmdAction::OpenFolder {
+                folder: folder.clone(),
+            },
+        });
+    }
+    if let Some(target) = &item.admin {
+        list.push(PanelAction {
+            id: "admin".to_owned(),
+            title: "Esegui come amministratore".to_owned(),
+            subtitle: target.describe(),
+            icon: "A".to_owned(),
+            action: CmdAction::RunAsAdmin {
+                target: target.clone(),
+            },
+        });
+    }
+    list
+}
+
+// ---------------------------------------------------------------- esecuzione
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExecOutcome {
+    /// Chiude il launcher.
+    Close,
+    /// Lascia il launcher aperto e mostra il messaggio in basso.
+    Stay(String),
+    /// Serve una seconda conferma prima di eseguire.
+    Confirm(String),
+}
+
+#[cfg(windows)]
+pub fn copy_to_clipboard(text: &str) -> bool {
+    crate::native::set_clipboard_text(text)
+}
+
+#[cfg(not(windows))]
+pub fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write as _;
+    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
+    let (program, args): (&str, Vec<&str>) = if wayland {
+        ("wl-copy", Vec::new())
+    } else {
+        ("xclip", vec!["-selection", "clipboard"])
+    };
+    let Ok(mut child) = Process::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok()
+}
+
+#[cfg(windows)]
+pub fn read_clipboard() -> Option<String> {
+    crate::native::clipboard_text()
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard() -> Option<String> {
+    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
+    let (program, args): (&str, Vec<&str>) = if wayland {
+        ("wl-paste", vec!["-n"])
+    } else {
+        ("xclip", vec!["-selection", "clipboard", "-o"])
+    };
+    let output = Process::new(program).args(&args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Lancia un programma staccato, senza finestra di console su Windows.
+pub fn spawn_detached(argv: &[String]) -> Result<(), String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err("Comando non disponibile su questo sistema.".to_owned());
+    };
+    let mut command = Process::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Non riesco ad avviare «{program}» ({error})."))
+}
+
+fn spawn_ask(prompt: Option<&str>, capture: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("Programma non trovato ({error})."))?;
+    let mut command = Process::new(exe);
+    command.arg("--ask-window");
+    if capture {
+        command.arg("--capture");
+    }
+    if let Some(prompt) = prompt.map(str::trim).filter(|value| !value.is_empty()) {
+        command.arg("--question").arg(prompt);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Non riesco ad aprire la chat di NOKK ({error})."))
+}
+
+/// Esegue un'azione del launcher. `confirmed` è vero solo dopo la seconda conferma.
+pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -> ExecOutcome {
+    let platform = current_platform();
+    match action {
+        CmdAction::Ask { prompt, capture } => match spawn_ask(prompt.as_deref(), *capture) {
+            Ok(()) => ExecOutcome::Close,
+            Err(message) => ExecOutcome::Stay(message),
+        },
+        CmdAction::OpenApp { entry } => {
+            let argv = app_launch_command(entry, platform);
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::OpenUrl { url } => {
+            let url = url.trim();
+            if url.is_empty() {
+                return ExecOutcome::Stay("Indirizzo mancante.".to_owned());
+            }
+            let argv = open_url_command(url, platform);
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::Calc { result } => {
+            if result.trim().is_empty() {
+                return ExecOutcome::Stay(
+                    "Scrivi un'espressione, per esempio 12*(3+4).".to_owned(),
+                );
+            }
+            if copy_to_clipboard(result) {
+                ExecOutcome::Stay(format!("Risultato copiato negli appunti: {result}"))
+            } else {
+                ExecOutcome::Stay(format!("Risultato: {result} (appunti non disponibili)."))
+            }
+        }
+        CmdAction::CopyText { text } => {
+            let clean = text.trim();
+            if clean.is_empty() {
+                return ExecOutcome::Stay("Gli appunti sono vuoti.".to_owned());
+            }
+            if copy_to_clipboard(clean) {
+                ExecOutcome::Stay(format!("Copiato negli appunti: {}", preview(clean)))
+            } else {
+                ExecOutcome::Stay("Appunti non disponibili su questo sistema.".to_owned())
+            }
+        }
+        CmdAction::System(system) => {
+            if system.needs_confirm() && !confirmed {
+                return ExecOutcome::Confirm(format!(
+                    "Confermi «{}»? Premi di nuovo Invio per confermare, Esc per annullare.",
+                    system.title()
+                ));
+            }
+            if *system == SystemAction::Screenshot {
+                return match crate::capture::capture() {
+                    Ok(shot) => {
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|value| value.as_secs())
+                            .unwrap_or_default();
+                        let path = config_path
+                            .with_file_name(format!("nokk-screenshot-{stamp}.png"));
+                        match std::fs::write(&path, &shot.bytes) {
+                            Ok(()) => ExecOutcome::Stay(format!(
+                                "Scatto salvato in {}",
+                                path.display()
+                            )),
+                            Err(error) => {
+                                ExecOutcome::Stay(format!("Scatto non salvato ({error})."))
+                            }
+                        }
+                    }
+                    Err(message) => ExecOutcome::Stay(message),
+                };
+            }
+            let argv = system_command(*system, platform);
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::Media(media) => match media {
+            MediaAction::PlayPause => {
+                crate::data::music_command("play-pause");
+                ExecOutcome::Close
+            }
+            MediaAction::Next => {
+                crate::data::music_command("next");
+                ExecOutcome::Close
+            }
+            MediaAction::Previous => {
+                crate::data::music_command("previous");
+                ExecOutcome::Close
+            }
+            MediaAction::OpenSpotify => {
+                let argv = open_url_command("spotify:", platform);
+                match spawn_detached(&argv) {
+                    Ok(()) => ExecOutcome::Close,
+                    Err(message) => ExecOutcome::Stay(message),
+                }
+            }
+            MediaAction::PlayPlaylist { name } => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return ExecOutcome::Stay(
+                        "Scrivi il nome della playlist, per esempio «riproduci la playlist Chill su spotify»."
+                            .to_owned(),
+                    );
+                }
+                let Some(request) =
+                    desktop::parse(&format!("riproduci la playlist {name} su spotify"))
+                else {
+                    return ExecOutcome::Stay("Comando playlist non valido.".to_owned());
+                };
+                let mode = DesktopMode::from_file(config_path);
+                match desktop::gate(mode, request) {
+                    desktop::Gate::Refused(message) => ExecOutcome::Stay(message),
+                    desktop::Gate::Confirm(request) => {
+                        if !confirmed {
+                            return ExecOutcome::Confirm(format!(
+                                "Confermi di riprodurre la playlist «{name}» su Spotify? Premi di nuovo Invio."
+                            ));
+                        }
+                        match desktop::execute(&request, config_path) {
+                            Ok(message) => ExecOutcome::Stay(message),
+                            Err(message) => ExecOutcome::Stay(message),
+                        }
+                    }
+                    desktop::Gate::Run(request) => {
+                        match desktop::execute(&request, config_path) {
+                            Ok(message) => ExecOutcome::Stay(message),
+                            Err(message) => ExecOutcome::Stay(message),
+                        }
+                    }
+                }
+            }
+        },
+        CmdAction::Desktop { request } => {
+            let text = request.trim();
+            let Some(parsed) = desktop::parse(text) else {
+                return ExecOutcome::Stay(format!("Comando desktop non riconosciuto: {text}"));
+            };
+            let mode = DesktopMode::from_file(config_path);
+            let request = match desktop::gate(mode, parsed) {
+                desktop::Gate::Refused(message) => return ExecOutcome::Stay(message),
+                desktop::Gate::Confirm(request) => {
+                    if !confirmed {
+                        return ExecOutcome::Confirm(format!(
+                            "Confermi «{}»? Premi di nuovo Invio per confermare, Esc per annullare.",
+                            request.summary
+                        ));
+                    }
+                    request
+                }
+                desktop::Gate::Run(request) => request,
+            };
+            let quick_close = matches!(
+                request.action,
+                desktop::Action::OpenApp { .. }
+                    | desktop::Action::OpenUrl { .. }
+                    | desktop::Action::Stop
+            );
+            match desktop::execute(&request, config_path) {
+                Ok(message) => {
+                    if quick_close && !message.is_empty() {
+                        ExecOutcome::Close
+                    } else if message.is_empty() {
+                        ExecOutcome::Close
+                    } else {
+                        ExecOutcome::Stay(message)
+                    }
+                }
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::OpenFolder { folder } => {
+            let argv = open_folder_command(folder, platform);
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::RunAsAdmin { target } => {
+            let argv = run_as_admin_command(target, platform);
+            if argv.is_empty() {
+                return ExecOutcome::Stay(
+                    "Esegui come amministratore è disponibile solo su Windows.".to_owned(),
+                );
+            }
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::OpenAsText { text } => {
+            let path = std::env::temp_dir().join("nokk-appunti.txt");
+            if let Err(error) = std::fs::write(&path, text) {
+                return ExecOutcome::Stay(format!("File temporaneo non scritto ({error})."));
+            }
+            let file = path.to_string_lossy().to_string();
+            let argv = open_url_command(&file, platform);
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- interfaccia
+
+fn search_id() -> egui::Id {
+    egui::Id::new("nokk-launcher-search")
+}
+
+fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+struct LauncherApp {
+    palette: Palette,
+    config: LauncherConfig,
+    config_path: PathBuf,
+    root: Value,
+    query: String,
+    last_query: String,
+    dirty: bool,
+    results: Vec<ResultItem>,
+    selected: usize,
+    apps: Vec<AppEntry>,
+    apps_rx: Option<Receiver<Vec<AppEntry>>>,
+    clipboard: Option<String>,
+    clipboard_at: Instant,
+    panel: bool,
+    panel_selected: usize,
+    actions: Vec<PanelAction>,
+    notice: Option<String>,
+    notice_warn: bool,
+    pending_confirm: Option<(String, String)>,
+    pending_rx: Option<(Receiver<ExecOutcome>, Option<String>)>,
+    placed: bool,
+    had_focus: bool,
+    opened_at: Instant,
+    scroll_to_selected: bool,
+    stop_path: PathBuf,
+    _lock_path: PathBuf,
+    _lock: Option<std::fs::File>,
+}
+
+impl LauncherApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        config_path: PathBuf,
+        config: LauncherConfig,
+        root: Value,
+        _lock: Option<std::fs::File>,
+        lock_path: PathBuf,
+    ) -> Self {
+        let palette = Palette::from_config(&root);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.visuals.override_text_color = Some(palette.text);
+            style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+            style.visuals.panel_fill = Color32::TRANSPARENT;
+        });
+        let cache = apps_cache_path(&config_path);
+        let apps = load_apps_cache(&cache);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let scanned = scan_apps(&start_menu_dirs());
+            let _ = tx.send(scanned);
+        });
+        let clipboard = read_clipboard();
+        let stop_path = config_path.with_file_name("launcher.stop");
+        let mut app = Self {
+            palette,
+            config,
+            config_path,
+            root,
+            query: String::new(),
+            last_query: String::new(),
+            dirty: true,
+            results: Vec::new(),
+            selected: 0,
+            apps,
+            apps_rx: Some(rx),
+            clipboard,
+            clipboard_at: Instant::now(),
+            panel: false,
+            panel_selected: 0,
+            actions: Vec::new(),
+            notice: None,
+            notice_warn: false,
+            pending_confirm: None,
+            pending_rx: None,
+            placed: false,
+            had_focus: false,
+            opened_at: Instant::now(),
+            scroll_to_selected: false,
+            stop_path,
+            _lock_path: lock_path,
+            _lock,
+        };
+        app.rebuild(None);
+        app
+    }
+
+    fn rebuild(&mut self, keep_id: Option<&str>) {
+        self.results = build_results(
+            &self.query,
+            &self.root,
+            &self.apps,
+            self.clipboard.as_deref(),
+        );
+        self.last_query = self.query.clone();
+        self.dirty = false;
+        if let Some(id) = keep_id {
+            if let Some(index) = self.results.iter().position(|item| item.id == id) {
+                self.selected = index;
+            } else {
+                self.selected = self.selected.min(self.results.len().saturating_sub(1));
+            }
+        } else {
+            self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        }
+        self.scroll_to_selected = true;
+        if self.panel {
+            self.refresh_actions();
+        }
+    }
+
+    fn refresh_actions(&mut self) {
+        self.actions = self
+            .results
+            .get(self.selected)
+            .map(panel_actions)
+            .unwrap_or_default();
+        self.panel_selected = self.panel_selected.min(self.actions.len().saturating_sub(1));
+    }
+
+    fn open_panel(&mut self) {
+        if self.results.is_empty() {
+            return;
+        }
+        self.refresh_actions();
+        if !self.actions.is_empty() {
+            self.panel = true;
+            self.panel_selected = 0;
+            self.pending_confirm = None;
+        }
+    }
+
+    fn remember(&mut self, id: &str) {
+        push_recent(&mut self.root, id);
+        write_config(&self.config_path, &self.root);
+        self.rebuild(Some(id));
+    }
+
+    fn apply_outcome(
+        &mut self,
+        outcome: ExecOutcome,
+        ctx: &egui::Context,
+        item_id: Option<&str>,
+    ) {
+        match outcome {
+            ExecOutcome::Close => {
+                if let Some(id) = item_id {
+                    self.remember(id);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ExecOutcome::Stay(message) => {
+                if let Some(id) = item_id {
+                    self.remember(id);
+                }
+                self.notice = if message.trim().is_empty() {
+                    None
+                } else {
+                    Some(message)
+                };
+                self.notice_warn = false;
+                self.pending_confirm = None;
+                if item_id.is_none() {
+                    self.panel = false;
+                }
+            }
+            ExecOutcome::Confirm(message) => {
+                self.pending_confirm = item_id.map(|id| (id.to_owned(), message.clone()));
+                self.notice = Some(message);
+                self.notice_warn = true;
+            }
+        }
+    }
+
+    fn run_action(
+        &mut self,
+        action: CmdAction,
+        ctx: &egui::Context,
+        item_id: Option<&str>,
+        confirmed: bool,
+    ) {
+        if let CmdAction::Media(MediaAction::PlayPlaylist { name }) = &action {
+            if !name.trim().is_empty() && (confirmed || DesktopMode::from_file(&self.config_path) != DesktopMode::Ask) {
+                let action = action.clone();
+                let config_path = self.config_path.clone();
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let outcome = execute_action(&action, confirmed, &config_path);
+                    let _ = tx.send(outcome);
+                });
+                self.pending_rx = Some((rx, item_id.map(str::to_owned)));
+                self.notice = Some(format!("Avvio la playlist «{name}» su Spotify…"));
+                self.notice_warn = false;
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let outcome = execute_action(&action, confirmed, &self.config_path);
+        let id = item_id.map(str::to_owned);
+        self.apply_outcome(outcome, ctx, id.as_deref());
+    }
+
+    fn execute_selected(&mut self, ctx: &egui::Context) {
+        if self.panel {
+            let Some(action) = self
+                .actions
+                .get(self.panel_selected)
+                .map(|entry| entry.action.clone())
+            else {
+                return;
+            };
+            self.run_action(action, ctx, None, false);
+            return;
+        }
+        let Some(item) = self.results.get(self.selected).cloned() else {
+            return;
+        };
+        let already = self
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|(id, _)| id == &item.id);
+        let id = item.id.clone();
+        self.run_action(item.action, ctx, Some(&id), already);
+    }
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        if self.stop_path.exists() {
+            let _ = std::fs::remove_file(&self.stop_path);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let mut received: Option<(ExecOutcome, Option<String>)> = None;
+        let mut drop_rx = false;
+        if let Some((rx, id)) = &self.pending_rx {
+            match rx.try_recv() {
+                Ok(outcome) => received = Some((outcome, id.clone())),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => drop_rx = true,
+            }
+        }
+        if drop_rx {
+            self.pending_rx = None;
+        }
+        if let Some((outcome, id)) = received {
+            self.pending_rx = None;
+            self.apply_outcome(outcome, ctx, id.as_deref());
+        }
+        if let Some(rx) = &self.apps_rx {
+            if let Ok(scanned) = rx.try_recv() {
+                self.apps = scanned;
+                save_apps_cache(&apps_cache_path(&self.config_path), &self.apps);
+                self.apps_rx = None;
+                self.dirty = true;
+            }
+        }
+        if self.clipboard_at.elapsed() >= Duration::from_millis(1500) {
+            self.clipboard_at = Instant::now();
+            let fresh = read_clipboard();
+            if fresh != self.clipboard {
+                self.clipboard = fresh;
+                self.dirty = true;
+            }
+        }
+        if self.query != self.last_query {
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.rebuild(None);
+        }
+
+        // Fuori dalla finestra il launcher si chiude da solo.
+        let focused = ctx.input(|input| input.viewport().focused);
+        if focused == Some(true) {
+            self.had_focus = true;
+        } else if focused == Some(false) && self.had_focus {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        let (down, up, tab, ctrl_enter, enter, esc) = ctx.input_mut(|input| {
+            let down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+            let up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            let tab = input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            let ctrl_enter = input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
+            let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let esc = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            (down, up, tab, ctrl_enter, enter, esc)
+        });
+
+        if esc {
+            if self.panel {
+                self.panel = false;
+                ctx.request_repaint();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+        if tab {
+            if self.panel {
+                self.panel = false;
+            } else {
+                self.open_panel();
+            }
+            ctx.request_repaint();
+        }
+        if ctrl_enter && !self.panel {
+            self.open_panel();
+            ctx.request_repaint();
+        }
+        if down || up {
+            self.pending_confirm = None;
+            if self.panel {
+                if !self.actions.is_empty() {
+                    let len = self.actions.len();
+                    self.panel_selected = if down {
+                        (self.panel_selected + 1) % len
+                    } else {
+                        (self.panel_selected + len - 1) % len
+                    };
+                }
+            } else if !self.results.is_empty() {
+                let len = self.results.len();
+                self.selected = if down {
+                    (self.selected + 1) % len
+                } else {
+                    (self.selected + len - 1) % len
+                };
+            }
+            self.scroll_to_selected = true;
+            ctx.request_repaint();
+        }
+        if enter && !ctrl_enter {
+            self.execute_selected(ctx);
+        }
+
+        if !self.placed {
+            if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+                if monitor.x > 1.0 && monitor.y > 1.0 {
+                    self.placed = true;
+                    let size = Vec2::new(self.config.width, WINDOW_HEIGHT);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    let x = ((monitor.x - size.x) / 2.0).max(0.0);
+                    let y = (monitor.y * 0.20).max(0.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        egui::pos2(x, y),
+                    ));
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+}
+
+fn paint_rich(
+    painter: &egui::Painter,
+    center_left: egui::Pos2,
+    text: &str,
+    hits: &[usize],
+    size: f32,
+    base: Color32,
+    accent: Color32,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    for (run, hit) in highlight_runs(text, hits) {
+        job.append(
+            &run,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(size),
+                color: if hit { accent } else { base },
+                ..Default::default()
+            },
+        );
+    }
+    let galley = painter.layout_job(job);
+    let pos = egui::pos2(center_left.x, center_left.y - galley.size().y * 0.5);
+    painter.galley(pos, galley, base);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    width: f32,
+    selected: bool,
+    icon: &str,
+    title: &str,
+    subtitle: &str,
+    title_hits: &[usize],
+    subtitle_hits: &[usize],
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), egui::Sense::click());
+    let painter = ui.painter().with_clip_rect(rect);
+    if selected {
+        painter.rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            CornerRadius::same(10),
+            blend(palette.soft, palette.accent, 0.20),
+        );
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            CornerRadius::same(10),
+            palette.soft,
+        );
+    }
+    let tile = Rect::from_center_size(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        Vec2::splat(30.0),
+    );
+    painter.rect_filled(
+        tile,
+        CornerRadius::same(8),
+        if selected {
+            blend(palette.soft, palette.accent, 0.14)
+        } else {
+            palette.soft
+        },
+    );
+    painter.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(11.0),
+        if selected { palette.accent } else { palette.text },
+    );
+    let title_x = rect.left() + 48.0;
+    paint_rich(
+        &painter,
+        egui::pos2(title_x, rect.center().y - 9.0),
+        &one_line(title, 58),
+        title_hits,
+        13.5,
+        palette.text,
+        palette.accent,
+    );
+    paint_rich(
+        &painter,
+        egui::pos2(title_x, rect.center().y + 9.0),
+        &one_line(subtitle, 78),
+        subtitle_hits,
+        10.5,
+        palette.muted,
+        palette.accent,
+    );
+    response
+}
+
+fn draw_footer(
+    painter: &egui::Painter,
+    rect: Rect,
+    palette: &Palette,
+    hints: &[(&str, &str)],
+    notice: Option<(&str, bool)>,
+) {
+    let mut x = rect.left() + 2.0;
+    let cy = rect.center().y;
+    for (key, label) in hints {
+        let galley = painter.layout_no_wrap((*key).to_owned(), FontId::proportional(9.5), palette.text);
+        let width = galley.size().x + 12.0;
+        let badge = Rect::from_min_size(egui::pos2(x, cy - 9.0), Vec2::new(width, 18.0));
+        painter.rect_filled(badge, CornerRadius::same(5), palette.soft);
+        painter.rect_stroke(
+            badge,
+            CornerRadius::same(5),
+            Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(x + 6.0, cy - galley.size().y * 0.5),
+            galley,
+            palette.text,
+        );
+        x += width + 5.0;
+        let label_galley =
+            painter.layout_no_wrap((*label).to_owned(), FontId::proportional(10.5), palette.muted);
+        let label_width = label_galley.size().x;
+        painter.galley(
+            egui::pos2(x, cy - label_galley.size().y * 0.5),
+            label_galley,
+            palette.muted,
+        );
+        x += label_width + 14.0;
+    }
+    if let Some((text, warn)) = notice {
+        let room = rect.right() - x - 4.0;
+        if room > 60.0 {
+            let max_chars = ((room / 6.0).floor() as usize).clamp(8, 80);
+            let short = one_line(text, max_chars);
+            let color = if warn { palette.accent } else { palette.muted };
+            painter.text(
+                egui::pos2(rect.right() - 2.0, cy),
+                Align2::RIGHT_CENTER,
+                short,
+                FontId::proportional(10.5),
+                color,
+            );
+        }
+    }
+}
+
+impl LauncherApp {
+    fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = self.palette.clone();
+        let outer = ui.max_rect();
+        let transparent = self.config.transparent;
+        let inset = if transparent { 12.0 } else { 0.0 };
+        let panel = outer.shrink(inset);
+        let radius = if transparent { 22.0 } else { 0.0 };
+        let progress = if self.config.animate {
+            smooth((self.opened_at.elapsed().as_secs_f32() / 0.16).min(1.0))
+        } else {
+            1.0
+        };
+        if self.config.animate && progress < 1.0 {
+            ctx.request_repaint();
+        }
+        let painter = ui.painter().clone();
+        if transparent {
+            for (spread, alpha) in [(14.0, 10u8), (10.0, 14), (6.0, 18), (3.0, 24)] {
+                painter.rect_filled(
+                    panel.expand(spread),
+                    CornerRadius::same((radius + spread).min(40.0) as u8),
+                    Color32::from_black_alpha(alpha),
+                );
+            }
+        }
+        painter.rect_filled(panel, CornerRadius::same(radius as u8), palette.panel);
+        painter.rect_stroke(
+            panel,
+            CornerRadius::same(radius as u8),
+            Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let grip = ui.interact(panel, ui.scope_id().with("launcher-drag"), egui::Sense::drag());
+        if grip.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if self.config.animate {
+            ui.multiply_opacity(0.35 + 0.65 * progress);
+        }
+
+        let inner = panel.shrink2(Vec2::new(18.0, 12.0));
+        let top = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 50.0));
+        if self.panel {
+            let title = self
+                .results
+                .get(self.selected)
+                .map(|item| format!("Azioni · {}", item.title))
+                .unwrap_or_else(|| "Azioni".to_owned());
+            ui.painter().text(
+                egui::pos2(top.left(), top.top() + 8.0),
+                Align2::LEFT_TOP,
+                "AZIONI",
+                FontId::proportional(9.5),
+                palette.muted,
+            );
+            ui.painter().text(
+                egui::pos2(top.left(), top.top() + 24.0),
+                Align2::LEFT_TOP,
+                one_line(&title, 70),
+                FontId::proportional(18.0),
+                palette.text,
+            );
+        } else {
+            let center = egui::pos2(top.left() + 13.0, top.center().y);
+            ui.painter()
+                .circle_stroke(center, 6.0, Stroke::new(1.6, palette.muted));
+            let handle = egui::pos2(top.left() + 17.5, top.center().y + 4.5);
+            ui.painter().line_segment(
+                [handle, egui::pos2(handle.x + 4.5, handle.y + 4.5)],
+                Stroke::new(1.6, palette.muted),
+            );
+            let field = Rect::from_min_max(
+                egui::pos2(top.left() + 32.0, top.top() + 4.0),
+                egui::pos2(top.right(), top.bottom() - 4.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(field)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let edit = egui::TextEdit::singleline(&mut self.query)
+                .id(search_id())
+                .frame(egui::Frame::NONE)
+                .font(FontId::proportional(21.0))
+                .text_color(palette.text)
+                .hint_text(
+                    egui::RichText::new("Cerca comandi, app, calcoli\u{2026}")
+                        .size(20.0)
+                        .color(palette.muted),
+                )
+                .desired_width(f32::INFINITY);
+            let response = child.add(edit);
+            if response.changed() {
+                self.dirty = true;
+                self.selected = 0;
+                self.panel = false;
+                self.pending_confirm = None;
+                ctx.request_repaint();
+            }
+            if !response.has_focus() {
+                response.request_focus();
+            }
+        }
+
+        let divider_y = top.bottom() + 4.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(inner.left(), divider_y),
+                egui::pos2(inner.right(), divider_y),
+            ],
+            Stroke::new(1.0, palette.border),
+        );
+        let footer = Rect::from_min_max(
+            egui::pos2(inner.left(), inner.bottom() - 24.0),
+            egui::pos2(inner.right(), inner.bottom()),
+        );
+        let body = Rect::from_min_max(
+            egui::pos2(inner.left(), divider_y + 6.0),
+            egui::pos2(inner.right(), footer.top() - 6.0),
+        );
+
+        let mut clicked_row: Option<usize> = None;
+        let mut clicked_action: Option<usize> = None;
+        if self.panel {
+            let actions = self.actions.clone();
+            let palette_ref = &palette;
+            let selected = self.panel_selected;
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            body_ui.set_clip_rect(body);
+            egui::ScrollArea::vertical()
+                .id_salt("launcher-actions")
+                .auto_shrink([false, false])
+                .show(&mut body_ui, |ui| {
+                    ui.set_min_width((body.width() - 12.0).max(10.0));
+                    if actions.is_empty() {
+                        ui.add_space(20.0);
+                        ui.label(
+                            egui::RichText::new("Nessuna azione per questo comando.")
+                                .size(12.0)
+                                .color(palette_ref.muted),
+                        );
+                    }
+                    for (index, entry) in actions.iter().enumerate() {
+                        let row = draw_row(
+                            ui,
+                            palette_ref,
+                            ui.available_width(),
+                            index == selected,
+                            &entry.icon,
+                            &entry.title,
+                            &entry.subtitle,
+                            &[],
+                            &[],
+                        );
+                        if row.clicked() {
+                            clicked_action = Some(index);
+                        }
+                    }
+                });
+        } else {
+            let results = self.results.clone();
+            let palette_ref = &palette;
+            let selected = self.selected;
+            let mut scroll_to = self.scroll_to_selected;
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            body_ui.set_clip_rect(body);
+            egui::ScrollArea::vertical()
+                .id_salt("launcher-results")
+                .auto_shrink([false, false])
+                .show(&mut body_ui, |ui| {
+                    ui.set_min_width((body.width() - 12.0).max(10.0));
+                    if results.is_empty() {
+                        ui.add_space(20.0);
+                        ui.label(
+                            egui::RichText::new("Nessun comando trovato.")
+                                .size(12.0)
+                                .color(palette_ref.muted),
+                        );
+                    }
+                    let mut last_category: Option<&str> = None;
+                    for (index, item) in results.iter().enumerate() {
+                        if last_category != Some(item.category.as_str()) {
+                            if last_category.is_some() {
+                                ui.add_space(6.0);
+                            }
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(item.category.to_uppercase())
+                                    .size(9.5)
+                                    .strong()
+                                    .color(palette_ref.muted),
+                            );
+                            last_category = Some(item.category.as_str());
+                        }
+                        let row = draw_row(
+                            ui,
+                            palette_ref,
+                            ui.available_width(),
+                            index == selected,
+                            &item.icon,
+                            &item.title,
+                            &item.subtitle,
+                            &item.title_hits,
+                            &item.subtitle_hits,
+                        );
+                        if index == selected && scroll_to {
+                            ui.scroll_to_rect(row.rect, Some(egui::Align::Center));
+                            scroll_to = false;
+                        }
+                        if row.clicked() {
+                            clicked_row = Some(index);
+                        }
+                    }
+                });
+            self.scroll_to_selected = false;
+        }
+
+        let hints: Vec<(&str, &str)> = if self.panel {
+            vec![
+                ("Invio", "Esegui azione"),
+                ("Tab", "Torna"),
+                ("Esc", "Chiudi pannello"),
+            ]
+        } else {
+            vec![
+                ("Invio", "Esegui"),
+                ("Tab", "Azioni"),
+                ("Esc", "Chiudi"),
+            ]
+        };
+        let notice = self.notice.as_deref().map(|text| (text, self.notice_warn));
+        draw_footer(ui.painter(), footer, &palette, &hints, notice);
+
+        if let Some(index) = clicked_action {
+            self.panel_selected = index;
+            self.execute_selected(ctx);
+        } else if let Some(index) = clicked_row {
+            self.selected = index;
+            self.scroll_to_selected = true;
+            self.execute_selected(ctx);
+        }
+    }
+}
+
+impl eframe::App for LauncherApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.config.transparent {
+            egui::Rgba::TRANSPARENT.to_array()
+        } else {
+            let color = self.palette.panel;
+            [
+                color.r() as f32 / 255.0,
+                color.g() as f32 / 255.0,
+                color.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+        self.draw(ui, &ctx);
+    }
+}
+
+/// Apre il launcher. Con `toggle` un secondo invio della scorciatoia, se una
+/// finestra è già aperta, la chiude invece di aprirne un'altra.
+pub fn run(toggle: bool) -> eframe::Result {
+    let config_path = crate::api::config_path();
+    if let Some(parent) = config_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stop_path = config_path.with_file_name("launcher.stop");
+    let lock_path = config_path.with_file_name("launcher.lock");
+    let mut lock: Option<std::fs::File> = None;
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        match file.try_lock() {
+            Ok(()) => lock = Some(file),
+            Err(_) => {
+                if toggle {
+                    let _ = std::fs::write(&stop_path, "close");
+                }
+                return Ok(());
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&stop_path);
+    let root = read_config(&config_path);
+    let config = LauncherConfig::from_root(&root);
+    let size = [config.width, WINDOW_HEIGHT];
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_transparent(config.transparent)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_active(true),
+        centered: false,
+        ..Default::default()
+    };
+    let launch_path = config_path.clone();
+    let lock_remove = lock_path.clone();
+    let stop_remove = stop_path.clone();
+    let result = eframe::run_native(
+        "NOKK Launcher",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(LauncherApp::new(
+                cc,
+                launch_path,
+                config,
+                root,
+                lock,
+                lock_path,
+            )))
+        }),
+    );
+    let _ = std::fs::remove_file(&lock_remove);
+    let _ = std::fs::remove_file(&stop_remove);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nokk-launcher-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn sample_apps() -> Vec<AppEntry> {
+        vec![
+            AppEntry {
+                name: "Blocco note".to_owned(),
+                path: "C:\\Start\\Blocco note.lnk".to_owned(),
+                folder: "C:\\Start".to_owned(),
+            },
+            AppEntry {
+                name: "Calcolatrice".to_owned(),
+                path: "C:\\Start\\Calcolatrice.lnk".to_owned(),
+                folder: "C:\\Start".to_owned(),
+            },
+            AppEntry {
+                name: "Google Chrome".to_owned(),
+                path: "C:\\Start\\Chrome.lnk".to_owned(),
+                folder: "C:\\Start".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn fuzzy_match_prefers_exact_then_prefix_then_scattered() {
+        let exact = fuzzy_match("google", "google").unwrap();
+        let prefix = fuzzy_match("goo", "google").unwrap();
+        let scattered = fuzzy_match("gle", "google").unwrap();
+        assert!(exact.score > prefix.score);
+        assert!(prefix.score > scattered.score);
+        assert!(scattered.score > 0.0);
+        assert_eq!(scattered.positions, vec![0, 4, 5]);
+        assert_eq!(fuzzy_match("gmap", "Google Maps").unwrap().positions, vec![0, 7, 8, 9]);
+        assert!(fuzzy_match("GOOGLE", "Google").is_some());
+        assert!(fuzzy_match("xyz", "Google Maps").is_none());
+        assert!(fuzzy_match("", "Google").is_none());
+        // Le iniziali di parola valgono più delle lettere in mezzo.
+        let initials = fuzzy_match("gm", "Google Maps").unwrap();
+        let middle = fuzzy_match("gm", "Agom").unwrap();
+        assert!(initials.score > middle.score);
+    }
+
+    #[test]
+    fn highlight_runs_splits_matched_letters() {
+        let runs = highlight_runs("Google Maps", &[0, 7, 8]);
+        assert_eq!(
+            runs,
+            vec![
+                ("G".to_owned(), true),
+                ("oogle ".to_owned(), false),
+                ("Ma".to_owned(), true),
+                ("ps".to_owned(), false),
+            ]
+        );
+        assert_eq!(highlight_runs("abc", &[]), vec![("abc".to_owned(), false)]);
+    }
+
+    #[test]
+    fn search_text_is_parsed_into_commands_and_arguments() {
+        assert_eq!(parse_ask("chiedi che ore sono"), Some("che ore sono".to_owned()));
+        assert_eq!(parse_ask("Chiedi a NOKK: meteo"), Some("meteo".to_owned()));
+        assert_eq!(parse_ask("chiedi"), Some(String::new()));
+        assert_eq!(parse_ask("ciao"), None);
+
+        assert_eq!(
+            parse_web("g google test"),
+            Some((WebEngine::Google, "google test".to_owned()))
+        );
+        assert_eq!(
+            parse_web("cerca su google ciao mondo"),
+            Some((WebEngine::Google, "ciao mondo".to_owned()))
+        );
+        assert_eq!(parse_web("yt gatti"), Some((WebEngine::YouTube, "gatti".to_owned())));
+        assert_eq!(parse_web("wiki Roma"), Some((WebEngine::Wikipedia, "Roma".to_owned())));
+        assert_eq!(parse_web("gh rust"), Some((WebEngine::GitHub, "rust".to_owned())));
+        assert_eq!(parse_web("g"), Some((WebEngine::Google, String::new())));
+        assert_eq!(parse_web("gatto"), None);
+
+        assert_eq!(
+            parse_playlist("riproduci la playlist Chill Mix su spotify"),
+            Some("Chill Mix".to_owned())
+        );
+        assert_eq!(
+            parse_playlist("playlist \"Studio\""),
+            Some("Studio".to_owned())
+        );
+        assert_eq!(parse_playlist("metti playlist"), Some(String::new()));
+        assert_eq!(parse_playlist("ciao"), None);
+
+        assert_eq!(app_prefix("apri Chrome"), Some("Chrome".to_owned()));
+        assert_eq!(app_prefix("app note"), Some("note".to_owned()));
+        assert_eq!(app_prefix("apri"), None);
+    }
+
+    #[test]
+    fn calculator_handles_valid_expressions() {
+        assert_eq!(calculate("12*(3+4)"), Some(84.0));
+        assert_eq!(calculate("2 + 3 * 4"), Some(14.0));
+        assert_eq!(calculate("(2+3)*4"), Some(20.0));
+        assert_eq!(calculate("10 / 4"), Some(2.5));
+        assert_eq!(calculate("2^3^2"), Some(512.0));
+        assert_eq!(calculate("sqrt(16)"), Some(4.0));
+        assert_eq!(calculate("-3 + 10 / 2"), Some(2.0));
+        assert_eq!(calculate("7 % 4"), Some(3.0));
+        assert_eq!(calculate("1,5 + 2,5"), Some(4.0));
+        assert_eq!(format_number(84.0), "84");
+        assert_eq!(format_number(2.5), "2.5");
+        assert_eq!(format_number(-0.0), "0");
+    }
+
+    #[test]
+    fn calculator_rejects_strange_input() {
+        for bad in [
+            "", "   ", "1/0", "2 % 0", "2+", "abc", "__import__('os')", "2+3;4",
+            "(2+3", "2..3", "sqrt(-1)", "12 34", "1e999", "2+*3", "pi", "eval(1)",
+        ] {
+            assert_eq!(calculate(bad), None, "input: {bad}");
+        }
+    }
+
+    #[test]
+    fn system_commands_are_pure_and_predictable() {
+        assert_eq!(
+            system_command(SystemAction::Lock, Platform::Windows),
+            vec!["rundll32.exe", "user32.dll,LockWorkStation"]
+        );
+        assert_eq!(
+            system_command(SystemAction::Shutdown, Platform::Windows),
+            vec!["shutdown", "/s", "/t", "0"]
+        );
+        assert_eq!(
+            system_command(SystemAction::Restart, Platform::Windows),
+            vec!["shutdown", "/r", "/t", "0"]
+        );
+        assert_eq!(system_command(SystemAction::TaskManager, Platform::Windows), vec!["taskmgr"]);
+        assert_eq!(
+            system_command(SystemAction::Settings, Platform::Windows),
+            vec!["cmd", "/C", "start", "", "ms-settings:"]
+        );
+        assert_eq!(
+            system_command(SystemAction::Sleep, Platform::Windows),
+            vec!["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]
+        );
+        assert_eq!(system_command(SystemAction::Shutdown, Platform::Linux), vec!["systemctl", "poweroff"]);
+        assert!(system_command(SystemAction::Screenshot, Platform::Windows).is_empty());
+        assert!(SystemAction::Shutdown.needs_confirm());
+        assert!(SystemAction::Restart.needs_confirm());
+        assert!(!SystemAction::Lock.needs_confirm());
+        assert!(!SystemAction::Screenshot.needs_confirm());
+    }
+
+    #[test]
+    fn admin_and_launch_commands_are_built_without_running_them() {
+        let admin = run_as_admin_command(
+            &AdminTarget::program("C:\\Start\\Chrome.lnk"),
+            Platform::Windows,
+        );
+        assert_eq!(admin[0], "powershell");
+        assert!(admin.last().unwrap().contains("Start-Process"));
+        assert!(admin.last().unwrap().contains("-Verb RunAs"));
+        assert!(run_as_admin_command(&AdminTarget::program("x"), Platform::Linux).is_empty());
+
+        let app = sample_apps().remove(2);
+        assert_eq!(
+            app_launch_command(&app, Platform::Windows),
+            vec!["cmd", "/C", "start", "", "C:\\Start\\Chrome.lnk"]
+        );
+        assert_eq!(
+            open_folder_command("C:\\Start", Platform::Windows),
+            vec!["explorer", "C:\\Start"]
+        );
+        assert_eq!(
+            open_url_command("https://example.com", Platform::Windows),
+            vec!["cmd", "/C", "start", "", "https://example.com"]
+        );
+    }
+
+    #[test]
+    fn scan_apps_reads_lnk_files_recursively_and_caches_them() {
+        let dir = temp_dir("apps");
+        let start = dir.join("Start");
+        let sub = start.join("Utilità");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(start.join("Chrome.lnk"), b"x").unwrap();
+        std::fs::write(sub.join("Blocco note.lnk"), b"x").unwrap();
+        std::fs::write(start.join("storia.txt"), b"x").unwrap();
+        std::fs::write(start.join("Chrome.LNK"), b"x").unwrap();
+
+        let apps = scan_apps(&[start.clone()]);
+        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(names, vec!["Blocco note", "Chrome"]);
+        assert_eq!(apps[1].folder, start.to_string_lossy());
+
+        let cache = dir.join("launcher-apps.json");
+        save_apps_cache(&cache, &apps);
+        assert_eq!(load_apps_cache(&cache), apps);
+        assert!(load_apps_cache(&dir.join("manca.json")).is_empty());
+        assert!(scan_apps(&[dir.join("manca")]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_ids_move_to_front_and_keep_the_rest_of_dock_json() {
+        let mut root = json!({"nokk": {"desktop": "on"}, "theme": {"preset": "mint"}});
+        for index in 0..15 {
+            push_recent(&mut root, &format!("id-{index}"));
+        }
+        push_recent(&mut root, "id-10");
+        let recent = recent_ids(&root);
+        assert_eq!(recent.len(), RECENT_LIMIT);
+        assert_eq!(recent[0], "id-10");
+        assert_eq!(recent.iter().filter(|id| *id == "id-10").count(), 1);
+        assert_eq!(root["nokk"]["desktop"], json!("on"));
+        assert_eq!(root["theme"]["preset"], json!("mint"));
+
+        let dir = temp_dir("recent");
+        let path = dir.join("dock.json");
+        assert!(write_config(&path, &root));
+        assert_eq!(recent_ids(&read_config(&path))[0], "id-10");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_config_reads_clamps_and_validates_the_hotkey() {
+        assert_eq!(LauncherConfig::from_root(&json!({})), LauncherConfig::default());
+        let config = LauncherConfig::from_root(&json!({
+            "launcher": {"hotkey": "Ctrl+Shift+K", "width": 5000, "animate": false, "transparent": false}
+        }));
+        assert_eq!(config.hotkey, "Ctrl+Shift+K");
+        assert_eq!(config.width, MAX_WIDTH);
+        assert!(!config.animate);
+        assert!(!config.transparent);
+        let low = LauncherConfig::from_root(&json!({"launcher": {"width": 10, "hotkey": "Banana"}}));
+        assert_eq!(low.width, MIN_WIDTH);
+        assert_eq!(low.hotkey, DEFAULT_HOTKEY);
+
+        assert_eq!(parse_hotkey("Ctrl+Alt+Space"), Some((MOD_CONTROL | MOD_ALT, 0x20)));
+        assert_eq!(parse_hotkey("ctrl+shift+k"), Some((MOD_CONTROL | MOD_SHIFT, b'K' as u32)));
+        assert_eq!(parse_hotkey("Alt+F5"), Some((MOD_ALT, 0x74)));
+        assert_eq!(parse_hotkey("Space"), None);
+        assert_eq!(parse_hotkey("Ctrl+Banana"), None);
+        assert_eq!(parse_hotkey("Ctrl+Alt"), None);
+        assert_eq!(parse_hotkey("Ctrl+A+B"), None);
+    }
+
+    #[test]
+    fn empty_query_starts_with_ask_and_shows_desktop_only_when_enabled() {
+        let off = build_results("", &json!({}), &[], None);
+        assert_eq!(off.first().unwrap().id, "ask");
+        assert_eq!(off.first().unwrap().title, "Chiedi a NOKK");
+        assert!(!off.iter().any(|item| item.category == "Desktop"));
+        assert!(off.len() <= MAX_RESULTS);
+
+        let on = build_results("", &json!({"nokk": {"desktop": "on"}}), &[], None);
+        assert!(on.iter().any(|item| item.id == "desktop:notepad"));
+    }
+
+    #[test]
+    fn builtin_registry_has_every_required_command() {
+        let list = builtin_commands(&json!({}), Some("ciao"));
+        let ids: Vec<&str> = list.iter().map(|command| command.id.as_str()).collect();
+        for wanted in [
+            "ask", "web:google", "web:youtube", "web:wikipedia", "web:github", "calc",
+            "media:play", "media:next", "media:prev", "media:spotify", "media:playlist",
+            "system:lock", "system:sleep", "system:shutdown", "system:restart",
+            "system:task-manager", "system:settings", "system:screenshot", "clipboard",
+        ] {
+            assert!(ids.contains(&wanted), "manca {wanted}");
+        }
+        let clipboard = list.iter().find(|command| command.id == "clipboard").unwrap();
+        assert!(clipboard.subtitle.contains("ciao"));
+        assert!(clipboard.secondary.iter().any(|action| action.title == "Apri come testo"));
+        assert!(!ids.iter().any(|id| id.starts_with("desktop:")));
+    }
+
+    #[test]
+    fn fuzzy_search_finds_apps_and_highlights_letters() {
+        let apps = sample_apps();
+        let results = build_results("chrome", &json!({}), &apps, None);
+        assert_eq!(results.first().unwrap().id, "app:C:\\Start\\Chrome.lnk");
+        assert!(!results.first().unwrap().title_hits.is_empty());
+        let named = build_results("calc", &json!({}), &apps, None);
+        assert!(named.iter().any(|item| item.title == "Calcolatrice"));
+        let opened = build_results("apri chrome", &json!({}), &apps, None);
+        assert!(opened.iter().any(|item| item.id == "app:C:\\Start\\Chrome.lnk"));
+    }
+
+    #[test]
+    fn recent_use_pushes_the_command_up() {
+        let apps = sample_apps();
+        let mut root = json!({});
+        let results = build_results("", &root, &apps, None);
+        assert_ne!(results[0].id, "app:C:\\Start\\Blocco note.lnk");
+        push_recent(&mut root, "app:C:\\Start\\Blocco note.lnk");
+        let results = build_results("", &root, &apps, None);
+        assert_eq!(results[0].id, "app:C:\\Start\\Blocco note.lnk");
+        push_recent(&mut root, "ask");
+        let results = build_results("", &root, &apps, None);
+        assert_eq!(results[0].id, "ask");
+        assert_eq!(
+            rank_score(10.0, Some(0)) > rank_score(10.0, Some(2)),
+            true
+        );
+        assert_eq!(rank_score(10.0, None), 10.0);
+    }
+
+    #[test]
+    fn special_queries_become_calculator_web_ask_playlist_and_suggestions() {
+        let root = json!({"nokk": {"desktop": "on"}});
+        let calc = build_results("12*(3+4)", &root, &[], None);
+        assert!(calc[0].id.starts_with("calc:"));
+        assert_eq!(calc[0].title, "84");
+        assert_eq!(calc[0].copy.as_deref(), Some("84"));
+        assert!(matches!(calc[0].action, CmdAction::Calc { .. }));
+
+        let web = build_results("g google test", &root, &[], None);
+        assert_eq!(web[0].title, "Cerca «google test» su Google");
+        match &web[0].action {
+            CmdAction::OpenUrl { url } => {
+                assert_eq!(url, "https://www.google.com/search?q=google%20test");
+            }
+            other => panic!("azione inattesa: {other:?}"),
+        }
+
+        let ask = build_results("chiedi che tempo fa", &root, &[], None);
+        assert_eq!(ask[0].title, "Chiedi a NOKK");
+        assert!(matches!(&ask[0].action, CmdAction::Ask { prompt: Some(text), capture: false } if text == "che tempo fa"));
+
+        let playlist = build_results("riproduci la playlist Chill su spotify", &root, &[], None);
+        assert!(playlist[0].title.contains("Chill"));
+        assert!(matches!(&playlist[0].action, CmdAction::Media(MediaAction::PlayPlaylist { name }) if name == "Chill"));
+
+        let plain = build_results("meteo di domani", &json!({}), &[], None);
+        assert!(plain.iter().any(|item| item.id.starts_with("ask-suggest:")));
+        assert!(plain.iter().any(|item| item.id.starts_with("web-suggest:")));
+    }
+
+    #[test]
+    fn panel_actions_include_copy_folder_admin_and_secondary_actions() {
+        let apps = sample_apps();
+        let results = build_results("chrome", &json!({}), &apps, None);
+        let app_item = results.iter().find(|item| item.id.starts_with("app:")).unwrap();
+        let actions = panel_actions(app_item);
+        let titles: Vec<&str> = actions.iter().map(|action| action.title.as_str()).collect();
+        assert!(titles.contains(&"Copia"));
+        assert!(titles.contains(&"Apri cartella"));
+        assert!(titles.contains(&"Esegui come amministratore"));
+
+        let clip_root = json!({"nokk": {"desktop": "on"}});
+        let clip_results = build_results("appunti", &clip_root, &[], Some("testo copiato"));
+        let clip_item = clip_results.iter().find(|item| item.id == "clipboard").unwrap();
+        let clip_actions = panel_actions(clip_item);
+        let clip_titles: Vec<&str> = clip_actions.iter().map(|action| action.title.as_str()).collect();
+        assert!(clip_titles.contains(&"Apri come testo"));
+        assert!(clip_titles.contains(&"Copia"));
+    }
+
+    #[test]
+    fn web_urls_are_percent_encoded() {
+        assert_eq!(
+            WebEngine::Google.url("caffè e latte?"),
+            "https://www.google.com/search?q=caff%C3%A8%20e%20latte%3F"
+        );
+        assert!(WebEngine::YouTube.url("gatti").contains("search_query=gatti"));
+        assert!(WebEngine::Wikipedia.url("Roma").contains("search=Roma"));
+        assert!(WebEngine::GitHub.url("rust").contains("q=rust"));
+    }
+}

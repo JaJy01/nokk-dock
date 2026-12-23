@@ -18,6 +18,7 @@ mod capture;
 mod data;
 mod desktop;
 mod dock;
+mod launcher;
 mod native;
 mod power;
 mod small;
@@ -31,6 +32,9 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--small-window" || arg == "--ask-window") {
         return ask::run();
+    }
+    if args.iter().any(|arg| arg == "--launcher") {
+        return launcher::run(args.iter().any(|arg| arg == "--toggle"));
     }
     dock::run(args.iter().any(|arg| arg == "--opaque"))
 }

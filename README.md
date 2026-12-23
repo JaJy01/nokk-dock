@@ -1,7 +1,9 @@
 # NOKK Dock
 
 Dock da scrivania per NOKK: una barra in stile notch con musica, meteo, sistema,
-ora, appunti e una finestra «Chiedi a NOKK», scritta in Rust con `egui`/`eframe`.
+ora, appunti, il launcher in stile Raycast (ricerca fuzzy, app, comandi,
+calcolatrice, azioni con Tab) e una finestra «Chiedi a NOKK», scritta in Rust con
+`egui`/`eframe`.
 
 Ha il proprio repository e non fa parte del repository web di NOKK
 (<https://github.com/MrFranz2010/ai>): si collega al server NOKK locale o

@@ -539,6 +539,8 @@ pub struct Dock {
     mics_loaded: bool,
     /// Prova dal vivo in corso o appena finita (wake word / livello).
     voice_test: Option<Arc<Mutex<VoiceTest>>>,
+    /// In attesa dei tasti per la scorciatoia del launcher.
+    hotkey_capture: bool,
 }
 
 impl Dock {
@@ -607,6 +609,7 @@ impl Dock {
             mics: Vec::new(),
             mics_loaded: false,
             voice_test: None,
+            hotkey_capture: false,
         }
     }
 
@@ -1427,7 +1430,7 @@ impl Dock {
         );
         ui.label(
             RichText::new(
-                "Domanda, screenshot allegato e risposta. Ctrl+Alt+Spazio la apre da qualunque programma.",
+                "Domanda, screenshot allegato e risposta. Il launcher (Ctrl+Alt+Spazio di base) la apre come primo comando.",
             )
             .size(11.5)
             .color(palette.muted),
@@ -1641,6 +1644,7 @@ impl Dock {
         let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
         self.set_target(false);
         self.settings_open = 0.0;
+        crate::native::reload_hotkey();
         self.notice = Some("dock.json ricaricato".to_owned());
     }
 
@@ -2073,7 +2077,7 @@ impl Dock {
                 }
                 ui.label(
                     RichText::new(
-                        "Se accesa, «hey nock» apre la finestra piccola in basso, sopra le altre e senza rubare il clic. La scorciatoia Ctrl+Alt+Spazio apre sempre il pannello grande.",
+                        "Se accesa, «hey nock» apre la finestra piccola in basso, sopra le altre e senza rubare il clic. La scorciatoia del launcher apre il launcher in stile Raycast.",
                     )
                     .size(9.0)
                     .color(palette.muted),
@@ -2180,6 +2184,93 @@ impl Dock {
                             .on_hover_text(entry.detail);
                     }
                 }
+                ui.add_space(2.0);
+
+                // Launcher: scorciatoia, misura, animazione e trasparenza.
+                ui.label(RichText::new("Launcher").size(10.5).color(palette.muted));
+                let launcher_cfg = crate::launcher::LauncherConfig::from_root(&self.root);
+                ui.horizontal(|ui| {
+                    let label = if self.hotkey_capture {
+                        "Premi i tasti… (Esc annulla)"
+                    } else {
+                        "Rileva scorciatoia"
+                    };
+                    if chip(ui, label, self.hotkey_capture, &palette) {
+                        self.hotkey_capture = !self.hotkey_capture;
+                    }
+                    ui.label(
+                        RichText::new(format!("Scorciatoia: {}", launcher_cfg.hotkey))
+                            .size(9.5)
+                            .color(palette.muted),
+                    );
+                });
+                if self.hotkey_capture {
+                    let pressed = ctx.input(|input| {
+                        for event in &input.events {
+                            if let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } = event
+                            {
+                                if let Some(combo) =
+                                    crate::launcher::hotkey_from_keys(*key, modifiers)
+                                {
+                                    return Some(combo);
+                                }
+                            }
+                        }
+                        None
+                    });
+                    if let Some(combo) = pressed {
+                        section(&mut self.root, "launcher")["hotkey"] =
+                            Value::String(combo.clone());
+                        self.hotkey_capture = false;
+                        self.save();
+                        crate::native::reload_hotkey();
+                        self.notice = Some(format!("Scorciatoia del launcher: {combo}"));
+                    }
+                }
+                self.size_slider(
+                    ui,
+                    "larghezza finestra",
+                    "launcher",
+                    "width",
+                    launcher_cfg.width,
+                    520.0..=980.0,
+                );
+                ui.horizontal(|ui| {
+                    let animate = launcher_cfg.animate;
+                    let label = if animate {
+                        "Animazione: sì"
+                    } else {
+                        "Animazione: no"
+                    };
+                    if chip(ui, label, animate, &palette) {
+                        section(&mut self.root, "launcher")["animate"] =
+                            serde_json::json!(!animate);
+                        self.save();
+                    }
+                    let transparent = launcher_cfg.transparent;
+                    let label = if transparent {
+                        "Trasparenza: sì"
+                    } else {
+                        "Trasparenza: no"
+                    };
+                    if chip(ui, label, transparent, &palette) {
+                        section(&mut self.root, "launcher")["transparent"] =
+                            serde_json::json!(!transparent);
+                        self.save();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Il launcher si apre e si chiude con la scorciatoia: un secondo tocco lo chiude. Frecce su/giù scelgono, Invio esegue, Tab (o Ctrl+Invio) apre le azioni del comando scelto, Esc chiude: prima le azioni, poi il launcher. Clic fuori chiude; si può trascinare.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
                 ui.add_space(2.0);
 
                 // Forma e posizione stanno in alto: sono le prime cose da
@@ -2513,7 +2604,13 @@ impl eframe::App for Dock {
             ctx.request_repaint();
         }
 
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.hotkey_capture {
+            // Esc annulla la cattura della nuova scorciatoia.
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.hotkey_capture = false;
+                self.notice = Some("Scorciatoia non cambiata.".to_owned());
+            }
+        } else if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.target_open {
                 self.set_target(false);
             } else {
@@ -2578,8 +2675,8 @@ impl eframe::App for Dock {
 }
 
 pub fn run(opaque: bool) -> eframe::Result {
-    // Scorciatoia globale: Ctrl+Alt+Spazio apre il pannello vocale.
-    crate::native::spawn_quick_ask();
+    // Scorciatoia globale: apre (o chiude) il launcher in stile Raycast.
+    crate::native::spawn_launcher_hotkey();
     // Parola di attivazione (voice.wake_phrase, «Nok»): apre lo stesso pannello.
     crate::voice::spawn_wake_listener();
     let config_path = std::env::var("NOKK_DOCK_CONFIG")
