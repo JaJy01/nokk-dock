@@ -1457,15 +1457,21 @@ mod win {
         // 1. Spotify aperto e in primo piano (cercato per processo: il titolo
         //    della finestra cambia e diventa il nome del brano in ascolto).
         let mut found_window = app_window("spotify.exe", 2.0, config_path, started)?;
+        let mut opened_now = false;
         if found_window.is_none() {
             open_app("spotify")?;
-            found_window = app_window("spotify.exe", 8.0, config_path, started)?;
+            // L'avvio a freddo di Spotify può superare gli 8 secondi: aspetta
+            // fino a 20 secondi la finestra prima di dire che non c'è.
+            found_window = app_window("spotify.exe", 20.0, config_path, started)?;
+            opened_now = found_window.is_some();
         }
         let Some(mut hwnd) = found_window else {
             return Err("Spotify non trovato: controlla che sia aperto o installato.".to_owned());
         };
         bring_to_front(hwnd);
-        pause(0.4, config_path, started)?;
+        // Dopo un avvio a freddo la finestra compare prima che l'interfaccia
+        // sia pronta: aspetta, altrimenti Ctrl+K e la ricerca vanno persi.
+        pause(if opened_now { 4.0 } else { 0.4 }, config_path, started)?;
         if !is_foreground(hwnd) {
             bring_to_front(hwnd);
             pause(0.3, config_path, started)?;

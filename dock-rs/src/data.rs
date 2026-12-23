@@ -1463,7 +1463,7 @@ mod tests {
 
     #[test]
     fn artwork_is_read_from_a_file_url() {
-        let path = std::env::temp_dir().join("nokk-art-test.png");
+        let path = std::env::temp_dir().join(format!("nokk-art-test-{}.png", std::process::id()));
         let pixel = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
         pixel.save(&path).expect("scrittura png");
         let url = format!("file://{}", path.display());

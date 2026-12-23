@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn image_becomes_a_base64_attachment() {
-        let temp = std::env::temp_dir().join("nokk-shot-test.png");
+        let temp = std::env::temp_dir().join(format!("nokk-shot-test-{}.png", std::process::id()));
         std::fs::write(&temp, b"\x89PNG\r\n\x1a\n").unwrap();
         let image = image_from_file(temp.to_str().unwrap()).unwrap();
         assert_eq!(image.mime_type, "image/png");
