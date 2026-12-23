@@ -92,7 +92,9 @@ impl LauncherConfig {
 pub fn read_config(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|text| {
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+        })
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))
 }
@@ -553,6 +555,20 @@ pub fn parse_web(query: &str) -> Option<(WebEngine, String)> {
     None
 }
 
+/// Toglie un suffisso ASCII senza badare alle maiuscole, restando su confini
+/// di carattere validi (la minuscola di alcuni caratteri cambia di lunghezza).
+fn strip_suffix_ascii_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = text.len().checked_sub(suffix.len())?;
+    if !text.is_char_boundary(start) {
+        return None;
+    }
+    if text[start..].eq_ignore_ascii_case(suffix) {
+        Some(&text[..start])
+    } else {
+        None
+    }
+}
+
 /// Nome della playlist da «riproduci la playlist X su spotify» o «playlist X».
 pub fn parse_playlist(query: &str) -> Option<String> {
     let raw = query.trim();
@@ -577,10 +593,9 @@ pub fn parse_playlist(query: &str) -> Option<String> {
         }
         if lower.starts_with(&format!("{stem} ")) {
             let mut name = raw[stem.len()..].trim();
-            let lower_name = name.to_lowercase();
             for suffix in [" su spotify", " on spotify"] {
-                if lower_name.ends_with(suffix) {
-                    name = name[..name.len() - suffix.len()].trim_end();
+                if let Some(rest) = strip_suffix_ascii_case(name, suffix) {
+                    name = rest.trim_end();
                     break;
                 }
             }
@@ -620,7 +635,11 @@ pub fn calculate(input: &str) -> Option<f64> {
     if chars.is_empty() || !chars.iter().any(|ch| ch.is_ascii_digit()) {
         return None;
     }
-    let mut parser = CalcParser { chars, pos: 0 };
+    let mut parser = CalcParser {
+        chars,
+        pos: 0,
+        depth: 0,
+    };
     let value = parser.expr().ok()?;
     parser.skip();
     if parser.pos != parser.chars.len() || !value.is_finite() {
@@ -629,9 +648,13 @@ pub fn calculate(input: &str) -> Option<f64> {
     Some(value)
 }
 
+/// Livello massimo di parentesi e segni annidati: evita di riempire lo stack.
+const CALC_MAX_DEPTH: usize = 64;
+
 struct CalcParser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl CalcParser {
@@ -702,17 +725,24 @@ impl CalcParser {
     }
 
     fn unary(&mut self) -> Result<f64, ()> {
-        match self.peek() {
+        self.depth += 1;
+        if self.depth > CALC_MAX_DEPTH {
+            self.depth -= 1;
+            return Err(());
+        }
+        let result = match self.peek() {
             Some('+') => {
                 self.pos += 1;
                 self.unary()
             }
             Some('-') | Some('\u{2212}') => {
                 self.pos += 1;
-                Ok(-self.unary()?)
+                self.unary().map(|value| -value)
             }
             _ => self.power(),
-        }
+        };
+        self.depth -= 1;
+        result
     }
 
     fn power(&mut self) -> Result<f64, ()> {
@@ -2291,6 +2321,25 @@ pub fn read_clipboard() -> Option<String> {
     }
 }
 
+/// Apre un indirizzo, un file o una cartella con il programma predefinito.
+/// Su Windows passa da Windows stesso: niente `cmd`, quindi `&` e `%` nei
+/// percorsi o negli indirizzi non vengono interpretati come comandi.
+fn open_target(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if crate::native::shell_open(target) {
+            Ok(())
+        } else {
+            Err(format!("Non riesco ad aprire «{target}»."))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let argv = open_url_command(target, current_platform());
+        spawn_detached(&argv)
+    }
+}
+
 /// Lancia un programma staccato, senza finestra di console su Windows.
 pub fn spawn_detached(argv: &[String]) -> Result<(), String> {
     let Some((program, args)) = argv.split_first() else {
@@ -2338,20 +2387,16 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
             Ok(()) => ExecOutcome::Close,
             Err(message) => ExecOutcome::Stay(message),
         },
-        CmdAction::OpenApp { entry } => {
-            let argv = app_launch_command(entry, platform);
-            match spawn_detached(&argv) {
-                Ok(()) => ExecOutcome::Close,
-                Err(message) => ExecOutcome::Stay(message),
-            }
-        }
+        CmdAction::OpenApp { entry } => match open_target(&entry.path) {
+            Ok(()) => ExecOutcome::Close,
+            Err(message) => ExecOutcome::Stay(message),
+        },
         CmdAction::OpenUrl { url } => {
             let url = url.trim();
             if url.is_empty() {
                 return ExecOutcome::Stay("Indirizzo mancante.".to_owned());
             }
-            let argv = open_url_command(url, platform);
-            match spawn_detached(&argv) {
+            match open_target(url) {
                 Ok(()) => ExecOutcome::Close,
                 Err(message) => ExecOutcome::Stay(message),
             }
@@ -2427,13 +2472,10 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 crate::data::music_command("previous");
                 ExecOutcome::Close
             }
-            MediaAction::OpenSpotify => {
-                let argv = open_url_command("spotify:", platform);
-                match spawn_detached(&argv) {
-                    Ok(()) => ExecOutcome::Close,
-                    Err(message) => ExecOutcome::Stay(message),
-                }
-            }
+            MediaAction::OpenSpotify => match open_target("spotify:") {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            },
             MediaAction::PlayPlaylist { name } => {
                 let name = name.trim();
                 if name.is_empty() {
@@ -2508,13 +2550,10 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 Err(message) => ExecOutcome::Stay(message),
             }
         }
-        CmdAction::OpenFolder { folder } => {
-            let argv = open_folder_command(folder, platform);
-            match spawn_detached(&argv) {
-                Ok(()) => ExecOutcome::Close,
-                Err(message) => ExecOutcome::Stay(message),
-            }
-        }
+        CmdAction::OpenFolder { folder } => match open_target(folder) {
+            Ok(()) => ExecOutcome::Close,
+            Err(message) => ExecOutcome::Stay(message),
+        },
         CmdAction::RunAsAdmin { target } => {
             let argv = run_as_admin_command(target, platform);
             if argv.is_empty() {
@@ -2533,8 +2572,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 return ExecOutcome::Stay(format!("File temporaneo non scritto ({error})."));
             }
             let file = path.to_string_lossy().to_string();
-            let argv = open_url_command(&file, platform);
-            match spawn_detached(&argv) {
+            match open_target(&file) {
                 Ok(()) => ExecOutcome::Close,
                 Err(message) => ExecOutcome::Stay(message),
             }
@@ -2544,8 +2582,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
             if path.is_empty() {
                 return ExecOutcome::Stay("Percorso mancante.".to_owned());
             }
-            let argv = open_url_command(path, platform);
-            match spawn_detached(&argv) {
+            match open_target(path) {
                 Ok(()) => ExecOutcome::Close,
                 Err(message) => ExecOutcome::Stay(message),
             }
@@ -4066,6 +4103,12 @@ mod tests {
         let path = dir.join("dock.json");
         assert!(write_config(&path, &root));
         assert_eq!(recent_ids(&read_config(&path))[0], "id-10");
+        // dock.json salvato con BOM (Blocco note): si legge lo stesso.
+        std::fs::write(&path, format!("\u{feff}{}", serde_json::to_string(&root).unwrap()))
+            .unwrap();
+        assert_eq!(read_config(&path)["nokk"]["desktop"], json!("on"));
+        std::fs::write(&path, "non json").unwrap();
+        assert_eq!(read_config(&path), json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4419,5 +4462,43 @@ mod tests {
         assert!(results.len() <= MAX_RESULTS);
         assert!(results.iter().any(|item| item.title == "Terminale"));
         assert!(elapsed < Duration::from_secs(2), "ricerca troppo lenta: {elapsed:?}");
+    }
+
+    #[test]
+    fn calculator_stops_deep_nesting_without_crashing() {
+        let deep = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        assert_eq!(calculate(&deep), None);
+        let signs = format!("{}1", "-".repeat(5000));
+        assert_eq!(calculate(&signs), None);
+        let ok = format!("{}1{}", "(".repeat(30), ")".repeat(30));
+        assert_eq!(calculate(&ok), Some(1.0));
+    }
+
+    #[test]
+    fn playlist_names_with_odd_unicode_do_not_panic() {
+        assert_eq!(
+            parse_playlist("playlist ẞ su spotify"),
+            Some("ẞ".to_owned())
+        );
+        assert_eq!(
+            parse_playlist("playlist İ su Spotify"),
+            Some("İ".to_owned())
+        );
+        assert_eq!(
+            parse_playlist("riproduci la playlist ßtudio su spotify"),
+            Some("ßtudio".to_owned())
+        );
+    }
+
+    #[test]
+    fn target_opening_command_is_valid_on_every_platform() {
+        assert_eq!(
+            open_url_command("https://example.com/?a=1&b=2", Platform::Linux),
+            vec!["xdg-open", "https://example.com/?a=1&b=2"]
+        );
+        assert_eq!(
+            open_url_command("C:\\R&D\\file.txt", Platform::Mac),
+            vec!["open", "C:\\R&D\\file.txt"]
+        );
     }
 }

@@ -7,7 +7,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Read as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
@@ -20,6 +20,8 @@ pub const SECTION: &str = "extensions";
 pub const DEFAULT_TIMEOUT: u64 = 15;
 pub const MIN_TIMEOUT: u64 = 1;
 pub const MAX_TIMEOUT: u64 = 120;
+/// Byte massimi di stdout/stderr che si tengono in memoria per uno script.
+pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Testo del README copiato nella cartella delle estensioni.
 pub const README: &str = include_str!("../extensions/README.md");
@@ -72,7 +74,9 @@ impl ExtensionsConfig {
     pub fn from_file(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|text| {
+                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+            })
             .map(|root| Self::from_root(&root))
             .unwrap_or_default()
     }
@@ -178,6 +182,8 @@ fn clamp_timeout(value: u64) -> u64 {
 /// Legge `extension.json`. `folder` è il nome della cartella: vale come `name`
 /// quando il manifest non lo indica.
 pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
+    // Il Blocco note di Windows può salvare un BOM in testa al file.
+    let text = text.trim_start_matches('\u{feff}');
     let value: Value =
         serde_json::from_str(text).map_err(|error| format!("extension.json non valido ({error})."))?;
     if !value.is_object() {
@@ -696,6 +702,13 @@ pub fn run_process(argv: &[String], env: &[(String, String)], timeout: Duration)
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
+    // Gruppo di processi tutto suo: al timeout si chiude anche quello dei
+    // figli, senza toccare il gruppo di chi ha lanciato il launcher.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let started = Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -708,14 +721,14 @@ pub fn run_process(argv: &[String], env: &[(String, String)], timeout: Duration)
     let out_thread = std::thread::spawn(move || {
         let mut text = String::new();
         if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut text);
+            text = read_bounded(pipe, MAX_OUTPUT_BYTES);
         }
         text
     });
     let err_thread = std::thread::spawn(move || {
         let mut text = String::new();
         if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut text);
+            text = read_bounded(pipe, MAX_OUTPUT_BYTES);
         }
         text
     });
@@ -728,7 +741,10 @@ pub fn run_process(argv: &[String], env: &[(String, String)], timeout: Duration)
                 break;
             }
             Ok(None) => {}
-            Err(_) => break,
+            Err(_) => {
+                kill_tree(&mut child);
+                break;
+            }
         }
         if started.elapsed() >= timeout {
             timed_out = true;
@@ -749,6 +765,26 @@ pub fn run_process(argv: &[String], env: &[(String, String)], timeout: Duration)
     }
 }
 
+/// Legge un tubo fino in fondo, ma tiene al massimo `limit` byte: un output
+/// enorme non riempie la memoria e non lascia il processo bloccato sul tubo.
+/// I byte non UTF-8 diventano il carattere di sostituzione.
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> String {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                if kept.len() < limit {
+                    let room = limit - kept.len();
+                    kept.extend_from_slice(&buffer[..count.min(room)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
 /// Chiude il processo e i suoi figli: così i tubi di stdout/stderr si chiudono
 /// subito e il timeout vale davvero.
 fn kill_tree(child: &mut std::process::Child) {
@@ -760,6 +796,18 @@ fn kill_tree(child: &mut std::process::Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        if pid <= i32::MAX as u32 {
+            // -pid = tutto il gruppo creato con `process_group(0)`.
+            unsafe {
+                kill(-(pid as i32), 9);
+            }
+        }
     }
     let _ = pid;
     let _ = child.kill();
@@ -853,6 +901,8 @@ fn action_from_object(value: &Value) -> ExtensionItemAction {
 /// Legge stdout: una riga JSON per voce (oggetto con `title`, `subtitle`,
 /// `icon`, `action`), altrimenti il testo intero diventa un risultato unico.
 pub fn parse_stdout(stdout: &str) -> Result<ExtensionOutput, String> {
+    // Uno script PowerShell può stampare un BOM davanti alla prima riga.
+    let stdout = stdout.strip_prefix('\u{feff}').unwrap_or(stdout);
     let mut items: Vec<ExtensionItem> = Vec::new();
     let mut plain: Vec<&str> = Vec::new();
     let mut saw_json = false;
@@ -1260,6 +1310,20 @@ mod tests {
             parse_stdout("{\"error\":\"Qualcosa è andato storto\"}").unwrap_err(),
             "Qualcosa è andato storto"
         );
+        // BOM in testa (PowerShell/Blocco note): non rovina JSON né manifest.
+        let ExtensionOutput::List(with_bom) =
+            parse_stdout("\u{feff}{\"title\":\"Ciao\"}\n").unwrap()
+        else {
+            panic!("attesa lista con BOM");
+        };
+        assert_eq!(with_bom.len(), 1);
+        assert_eq!(with_bom[0].title, "Ciao");
+        let manifest = parse_manifest(
+            "\u{feff}{\"title\": \"Con BOM\", \"commands\": [{\"name\": \"a\", \"title\": \"A\"}]}",
+            "bom",
+        )
+        .unwrap();
+        assert_eq!(manifest.title, "Con BOM");
     }
 
     #[test]
@@ -1328,6 +1392,38 @@ mod tests {
             let script = manifest.script.as_deref().expect("script indicato");
             assert!(script.ends_with(".ps1"));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn process_timeout_also_stops_children_that_keep_the_pipe_open() {
+        let argv: Vec<String> = ["sh", "-c", "sleep 5 & wait"]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect();
+        let output = run_process(&argv, &[], Duration::from_millis(200));
+        assert!(output.timed_out);
+        assert!(
+            output.elapsed < Duration::from_secs(3),
+            "il timeout non ha chiuso i figli: {:?}",
+            output.elapsed
+        );
+    }
+
+    #[test]
+    fn bounded_output_caps_size_and_survives_non_utf8() {
+        use std::io::Cursor;
+        assert_eq!(
+            read_bounded(Cursor::new(b"abc\xff".to_vec()), 10),
+            "abc\u{fffd}"
+        );
+        let long = vec![b'a'; 100];
+        assert_eq!(read_bounded(Cursor::new(long), 10).len(), 10);
+        assert_eq!(read_bounded(Cursor::new(Vec::new()), 10), "");
+        assert_eq!(
+            read_bounded(Cursor::new(b"ciao".to_vec()), MAX_OUTPUT_BYTES),
+            "ciao"
+        );
     }
 
     #[test]

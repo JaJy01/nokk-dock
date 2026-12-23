@@ -649,7 +649,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centoquarantatré test coprono la parte senza interfaccia: comandi in più
+Centocinquantadue test coprono la parte senza interfaccia: comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
 processi filtrati e ordinati, ricerca file, appunti, elenco di aiuto, risultati

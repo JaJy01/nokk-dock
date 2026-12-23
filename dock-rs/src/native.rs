@@ -138,6 +138,18 @@ mod sys {
         pub fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
     }
 
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        pub fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+
     #[link(name = "gdi32")]
     unsafe extern "system" {
         pub fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut c_void;
@@ -958,6 +970,28 @@ pub fn clipboard_text() -> Option<String> {
         sys::CloseClipboard();
         text.filter(|value| !value.trim().is_empty())
     }
+}
+
+/// Apre un indirizzo, un file o una cartella con il programma predefinito di
+/// Windows, senza passare da `cmd`: i caratteri come `&` o `%` restano lettera.
+#[cfg(windows)]
+pub fn shell_open(target: &str) -> bool {
+    let wide = |text: &str| -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let verb = wide("open");
+    let file = wide(target);
+    let result = unsafe {
+        sys::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    result > 32
 }
 
 /// Copia testo negli appunti di Windows (UTF-16). Serve anche quando la

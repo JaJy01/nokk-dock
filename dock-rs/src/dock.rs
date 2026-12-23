@@ -555,7 +555,9 @@ impl Dock {
     fn new(cc: &eframe::CreationContext<'_>, config_path: PathBuf) -> Self {
         let mut root: Value = std::fs::read_to_string(&config_path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| {
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+            })
             .unwrap_or(Value::Null);
         if !root.is_object() {
             root = serde_json::json!({});
@@ -1641,7 +1643,9 @@ impl Dock {
     fn reload(&mut self, ctx: &egui::Context) {
         let mut root: Value = std::fs::read_to_string(&self.config_path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| {
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+            })
             .unwrap_or(Value::Null);
         if !root.is_object() {
             root = serde_json::json!({});
@@ -2872,7 +2876,9 @@ pub fn run(opaque: bool) -> eframe::Result {
     // Risparmio: segue schermo intero e impostazioni e avvisa NOKK e voce.
     let root: Value = std::fs::read_to_string(&config_path)
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| {
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+        })
         .unwrap_or(Value::Null);
     crate::power::spawn_monitor(
         crate::api::ApiConfig::from_value(&root),

@@ -60,7 +60,7 @@ impl Reminder {
     }
 
     pub fn remaining(&self, now: i64) -> String {
-        let seconds = (self.due - now).max(0) as u64;
+        let seconds = self.due.saturating_sub(now).max(0) as u64;
         format!("tra {}", duration_label(seconds))
     }
 }
@@ -276,6 +276,18 @@ pub fn save_reminders(config_path: &Path, reminders: &[Reminder]) {
     }
 }
 
+/// Id univoco per un promemoria con la stessa scadenza.
+fn next_reminder_id(due: i64, reminders: &[Reminder]) -> String {
+    let mut suffix = reminders.len() + 1;
+    loop {
+        let candidate = format!("{due}-{suffix}");
+        if !reminders.iter().any(|reminder| reminder.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 /// Aggiunge un timer o una sveglia e lo salva. `now` è l'ora locale attuale.
 pub fn add_reminder(config_path: &Path, spec: &ReminderSpec, now_minute_of_day: u32) -> Reminder {
     let now_hour = now_minute_of_day / 60;
@@ -284,7 +296,7 @@ pub fn add_reminder(config_path: &Path, spec: &ReminderSpec, now_minute_of_day: 
     let seconds = spec.seconds_from(now_hour, now_min, now_time.second());
     let due = now_time.timestamp() + seconds as i64;
     let mut reminders = load_reminders(config_path);
-    let id = format!("{}-{}", due, reminders.len() + 1);
+    let id = next_reminder_id(due, &reminders);
     let reminder = Reminder {
         id,
         kind: spec.kind,
@@ -348,7 +360,13 @@ pub fn notify(title: &str, body: &str) {
                 escape_single(title),
                 escape_single(body)
             );
-            let path = std::env::temp_dir().join("nokk-notify.ps1");
+            static NOTIFY_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let serial = NOTIFY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nokk-notify-{}-{serial}.ps1",
+                std::process::id()
+            ));
             let mut content = String::from("\u{feff}");
             content.push_str(&script);
             let _ = std::fs::write(&path, content);
@@ -526,9 +544,15 @@ pub struct Conversion {
 
 fn split_amount(token: &str) -> Option<(f64, String)> {
     let text = token.trim().replace(',', ".");
+    // Il numero finisce al primo carattere che non può farne parte: così
+    // «10 °C» dà 10 e «°c», non «10 °» e «c».
     let split = text
         .char_indices()
-        .find(|(index, ch)| *index > 0 && ch.is_alphabetic())
+        .find(|(index, ch)| {
+            !(ch.is_ascii_digit()
+                || *ch == '.'
+                || (*index == 0 && (*ch == '-' || *ch == '+')))
+        })
         .map(|(index, _)| index)
         .unwrap_or(text.len());
     let number: f64 = text[..split].trim().parse().ok()?;
@@ -536,6 +560,26 @@ fn split_amount(token: &str) -> Option<(f64, String)> {
         return None;
     }
     Some((number, text[split..].trim().to_lowercase()))
+}
+
+/// Ultima occorrenza di un separatore, senza usare gli indici del testo
+/// minuscolo (per alcuni caratteri Unicode la minuscola cambia di lunghezza).
+fn find_last_separator(text: &str, separator: &str) -> Option<(usize, usize)> {
+    if !separator.is_ascii() {
+        return text.rfind(separator).map(|position| (position, separator.len()));
+    }
+    let bytes = text.as_bytes();
+    let len = separator.len();
+    if bytes.len() < len {
+        return None;
+    }
+    (0..=bytes.len() - len)
+        .rev()
+        .find(|&start| {
+            text.is_char_boundary(start)
+                && bytes[start..start + len].eq_ignore_ascii_case(separator.as_bytes())
+        })
+        .map(|start| (start, len))
 }
 
 /// Riconosce «10 km in miglia», «72 f in c», «1 gb in mb», «u 10km mi».
@@ -552,10 +596,9 @@ pub fn parse_conversion(query: &str) -> Option<Conversion> {
     if text.is_empty() {
         return None;
     }
-    let lower_text = text.to_lowercase();
     let separator = [" in ", " to ", "->", "→", " a "]
         .iter()
-        .filter_map(|sep| lower_text.rfind(sep).map(|position| (position, sep.len())))
+        .filter_map(|sep| find_last_separator(&text, sep))
         .max_by_key(|(position, _)| *position);
     let (left, right) = match separator {
         Some((position, length)) => (
@@ -1121,6 +1164,7 @@ pub fn parse_json_command(query: &str) -> Option<(JsonMode, String)> {
 
 /// Formatta, minifica o valida un JSON. Errore leggibile in italiano.
 pub fn transform_json(mode: JsonMode, text: &str) -> Result<String, String> {
+    let text = text.trim_start_matches('\u{feff}');
     let value: Value =
         serde_json::from_str(text).map_err(|err| format!("JSON non valido: {err}"))?;
     match mode {
@@ -1173,8 +1217,11 @@ pub fn parse_date(text: &str) -> Option<NaiveDate> {
             } else {
                 NaiveDate::from_ymd_opt(third, second, first as u32)
             };
-            if date.is_some() {
-                return date;
+            // Solo anni a quattro cifre (1–9999): niente date fuori scala.
+            if let Some(date) = date {
+                if (1..=9999).contains(&date.year()) {
+                    return Some(date);
+                }
             }
         }
     }
@@ -1301,10 +1348,11 @@ pub fn parse_timestamp_text(query: &str) -> Option<TimestampInput> {
         }
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         if let Some(date) = tokens.first().and_then(|token| parse_date(token)) {
-            let (hour, minute) = tokens
-                .get(1)
-                .and_then(|token| parse_clock(token))
-                .unwrap_or((0, 0));
+            // Un'ora scritta e sbagliata non deve diventare mezzanotte in silenzio.
+            let (hour, minute) = match tokens.get(1) {
+                Some(token) => parse_clock(token)?,
+                None => (0, 0),
+            };
             return Some(TimestampInput::Date(date, hour, minute));
         }
         return None;
@@ -1642,6 +1690,11 @@ impl FilesConfig {
             .collect();
         if !root.is_object() {
             *root = json!({});
+        }
+        // Una sezione «files» rotta (testo, lista, null) si riporta a oggetto:
+        // altrimenti l'indice in scrittura va in panic.
+        if !root.get("files").is_some_and(Value::is_object) {
+            root["files"] = json!({});
         }
         root["files"]["folders"] = json!(list);
     }
@@ -2576,6 +2629,11 @@ mod tests {
         );
         assert_eq!(parse_json_command("json "), None);
         assert_eq!(parse_json_command("ciao"), None);
+        // JSON incollato da un file con BOM.
+        assert_eq!(
+            transform_json(JsonMode::Minify, "\u{feff}{\"a\": 1}").unwrap(),
+            "{\"a\":1}"
+        );
     }
 
     #[test]
@@ -2881,6 +2939,83 @@ mod tests {
         let (items, matched) = run("ciao");
         assert!(items.is_empty());
         assert!(!matched);
+    }
+
+    #[test]
+    fn unicode_case_changes_never_panic_the_parsers() {
+        // Caratteri la cui minuscola ha una lunghezza diversa: prima facevano
+        // tagliare il testo a metà carattere.
+        assert_eq!(parse_conversion("10 km ẞ in mi"), None);
+        assert_eq!(parse_conversion("10 ẞİ in mi"), None);
+        assert_eq!(parse_conversion("10 km in ẞ"), None);
+        assert_eq!(parse_conversion("10 km ǅ in mi"), None);
+        let mut order = 0usize;
+        let (_, matched) = dynamic_items("10 km ẞ in mi", &json!({}), fixed_now(), &mut order);
+        assert!(!matched);
+        assert_eq!(parse_reminder("timer 5 min ẞ"), None);
+        assert_eq!(parse_password("password ẞ"), parse_password("password"));
+        assert_eq!(parse_hash_command("md5 ẞ"), Some((HashAlg::Md5, false, "ẞ".to_owned())));
+        assert_eq!(parse_file_query("file ẞ"), Some(FileQuery::Search("ẞ".to_owned())));
+    }
+
+    #[test]
+    fn conversions_read_degree_signs_and_plain_symbols() {
+        let text = |query: &str| parse_conversion(query).map(|value| value.text);
+        assert_eq!(text("10 °C in °F").as_deref(), Some("10 °C = 50 °F"));
+        assert_eq!(text("-40°C in °F").as_deref(), Some("-40 °C = -40 °F"));
+        assert_eq!(text("10 °c in k").as_deref(), Some("10 °C = 283.15 K"));
+        assert_eq!(
+            text("10 celsius in fahrenheit").as_deref(),
+            Some("10 °C = 50 °F")
+        );
+        assert_eq!(text("+5 km in m").as_deref(), Some("5 km = 5000 m"));
+        assert_eq!(text("10 km ẞ 20 km in mi"), None);
+    }
+
+    #[test]
+    fn reminder_ids_are_unique_and_extremes_do_not_overflow() {
+        let make = |id: &str, due: i64| Reminder {
+            id: id.to_owned(),
+            kind: ReminderKind::Timer,
+            label: "Timer".to_owned(),
+            due,
+        };
+        let existing = vec![make("100-1", 100), make("100-3", 100)];
+        assert_eq!(next_reminder_id(100, &existing), "100-4");
+        assert_eq!(next_reminder_id(100, &[]), "100-1");
+        assert_eq!(make("x", i64::MIN).remaining(0), "tra 1 s");
+        assert_eq!(make("x", i64::MAX).remaining(0).starts_with("tra "), true);
+        let _ = make("x", i64::MAX).due_time();
+        let _ = make("x", i64::MIN).due_time();
+        assert_eq!(
+            parse_timestamp_text("timestamp 23/12/2026 25:00"),
+            None
+        );
+        assert_eq!(parse_timestamp_text("timestamp 23/12/2026 boh"), None);
+        assert_eq!(
+            parse_timestamp_text("timestamp 23/12/2026"),
+            Some(TimestampInput::Date(
+                NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+                0,
+                0
+            ))
+        );
+        assert_eq!(parse_date("01/01/0000"), None);
+        assert_eq!(parse_date("31/12/9999").is_some(), true);
+        assert_eq!(timestamp_result(&TimestampInput::Unix(i64::MAX)), None);
+        assert_eq!(timestamp_result(&TimestampInput::Unix(i64::MIN)), None);
+        let last = parse_date("31/12/9999").unwrap();
+        assert!(timestamp_result(&TimestampInput::Date(last, 23, 59)).is_some());
+    }
+
+    #[test]
+    fn files_config_fixes_broken_sections_instead_of_panicking() {
+        let mut root = json!({"files": "rotto"});
+        FilesConfig::set_text(&mut root, "/tmp/uno");
+        assert_eq!(FilesConfig::from_root(&root).folders.len(), 1);
+        let mut root = json!({"files": null});
+        FilesConfig::set_text(&mut root, "");
+        assert_eq!(root["files"]["folders"], json!([]));
     }
 }
 
