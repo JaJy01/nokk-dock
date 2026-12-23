@@ -108,6 +108,7 @@ pub enum Action {
     PressKey { combo: String },
     OpenApp { name: String },
     OpenUrl { url: String },
+    PlayPlaylist { name: String },
     FocusWindow { title: String },
     ListWindows,
     Wait { seconds: f32 },
@@ -492,6 +493,18 @@ pub fn parse(input: &str) -> Option<Request> {
         });
     }
 
+    // Riproduci una playlist su Spotify.
+    if let Some(name) = playlist_command(raw) {
+        return Some(Request {
+            action: Action::PlayPlaylist { name: name.clone() },
+            summary: if name.is_empty() {
+                "Riprodurre una playlist su Spotify".to_owned()
+            } else {
+                format!("Riprodurre la playlist «{name}» su Spotify")
+            },
+        });
+    }
+
     // Apri app o sito.
     for prefix in ["apri ", "lancia ", "avvia "] {
         if let Some(rest) = strip_prefix_ci(raw, prefix) {
@@ -569,6 +582,46 @@ pub fn parse(input: &str) -> Option<Request> {
         }
     }
 
+    None
+}
+
+/// Nome della playlist da un comando tipo «riproduci la playlist X su Spotify».
+/// `None` se il testo non è un comando playlist; una stringa vuota vuol dire
+/// che il nome manca (l'errore compare quando l'azione parte).
+fn playlist_command(input: &str) -> Option<String> {
+    let raw = input.trim();
+    let lower = raw.to_lowercase();
+    let stems = [
+        "riproduci la playlist",
+        "riproduci playlist",
+        "metti la playlist",
+        "metti playlist",
+        "avvia la playlist",
+        "avvia playlist",
+        "suona la playlist",
+        "suona playlist",
+        "play the playlist",
+        "play playlist",
+    ];
+    for stem in stems {
+        if let Some(rest) = lower.strip_prefix(stem) {
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let mut name = raw[stem.len()..].trim();
+            for suffix in ["su spotify", "on spotify"] {
+                let lower_name = name.to_lowercase();
+                if lower_name == suffix || lower_name.ends_with(&format!(" {suffix}")) {
+                    name = name[..name.len() - suffix.len()].trim_end();
+                    break;
+                }
+            }
+            let name = name
+                .trim_matches(|ch| ch == '"' || ch == '\u{201c}' || ch == '\u{201d}' || ch == '«' || ch == '»')
+                .trim();
+            return Some(name.to_owned());
+        }
+    }
     None
 }
 
@@ -829,8 +882,8 @@ mod win {
     use std::sync::Mutex;
 
     use super::{
-        base_name, display_name, drop_preview_lines, name_score, pause, stop_requested,
-        stopped_message, strip_article, Action, OcrLine,
+        base_name, display_name, drop_preview_lines, fold, name_score, name_tokens, pause,
+        stop_requested, stopped_message, strip_article, Action, OcrLine,
     };
     use std::path::Path;
 
@@ -891,6 +944,14 @@ mod win {
         fn GlobalLock(handle: Handle) -> *mut c_void;
         fn GlobalUnlock(handle: Handle) -> i32;
         fn GlobalFree(handle: Handle) -> Handle;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            buffer: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -1028,6 +1089,77 @@ mod win {
             }
         }
         None
+    }
+
+    /// Nome dell'eseguibile di un processo, in minuscolo (es. «spotify.exe»).
+    fn process_file_name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let handle = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if handle.is_null() {
+                return None;
+            }
+            let mut buffer = vec![0u16; 512];
+            let mut length = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+            CloseHandle(handle);
+            if ok == 0 || length == 0 {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buffer[..length as usize]);
+            Some(
+                path.rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_lowercase(),
+            )
+        }
+    }
+
+    /// Finestra principale di un'app cercata per nome di processo.
+    /// Serve per Spotify: il titolo della finestra diventa il nome del brano.
+    fn app_window(
+        file_name: &str,
+        timeout: f32,
+        config_path: &Path,
+        started: u128,
+    ) -> Result<Option<Hwnd>, String> {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs_f32(timeout.clamp(0.5, 20.0));
+        loop {
+            if stop_requested(config_path, started) {
+                return Err(stopped_message());
+            }
+            for (hwnd, _title) in list_windows() {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd as Hwnd, &mut pid);
+                }
+                if process_file_name(pid).as_deref() == Some(file_name) {
+                    return Ok(Some(hwnd as Hwnd));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            pause(0.25, config_path, started)?;
+        }
+    }
+
+    fn hwnd_rect(hwnd: Hwnd) -> Option<Rect> {
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
+        if ok == 0 {
+            return None;
+        }
+        Some(rect)
     }
 
     // ------------------------------------------------------------ appunti
@@ -1207,6 +1339,129 @@ mod win {
     }
 
     // ------------------------------------------------------------ app e finestre
+
+    /// Pulsante grande «Play» della pagina playlist, in millesimi del
+    /// rettangolo della finestra Spotify (98‰ da sinistra, 395‰ dall'alto).
+    /// Si somma sempre al rettangolo vero della finestra, quindi funziona
+    /// anche se è spostata o ridimensionata.
+    const PLAY_BUTTON_X_PER_MILLE: i32 = 98;
+    const PLAY_BUTTON_Y_PER_MILLE: i32 = 395;
+
+    fn play_playlist(name: &str, config_path: &Path, started: u128) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Indica il nome della playlist da riprodurre su Spotify.".to_owned());
+        }
+        // 1. Spotify aperto e in primo piano (cercato per processo: il titolo
+        //    della finestra cambia e diventa il nome del brano in ascolto).
+        let mut found_window = app_window("spotify.exe", 2.0, config_path, started)?;
+        if found_window.is_none() {
+            open_app("spotify")?;
+            found_window = app_window("spotify.exe", 8.0, config_path, started)?;
+        }
+        let Some(mut hwnd) = found_window else {
+            return Err("Spotify non trovato: controlla che sia aperto o installato.".to_owned());
+        };
+        bring_to_front(hwnd);
+        pause(0.4, config_path, started)?;
+        if !is_foreground(hwnd) {
+            bring_to_front(hwnd);
+            pause(0.3, config_path, started)?;
+        }
+        // 2. Cerca la playlist e apri il primo risultato.
+        press_keys("ctrl+k", config_path, started)?;
+        pause(0.5, config_path, started)?;
+        paste(name, config_path, started)?;
+        pause(0.4, config_path, started)?;
+        press_keys("enter", config_path, started)?;
+        pause(1.6, config_path, started)?;
+        press_keys("enter", config_path, started)?;
+        pause(2.0, config_path, started)?;
+        // 3. Controlla che la pagina aperta sia proprio quella playlist.
+        let Some(rect) = hwnd_rect(hwnd) else {
+            return Err("Finestra di Spotify non trovata dopo la ricerca.".to_owned());
+        };
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
+        if width < 300 || height < 200 || rect.left < -10000 {
+            // La finestra si è ridotta a icona: prova a riprenderla.
+            if let Ok(Some(other)) = app_window("spotify.exe", 1.0, config_path, started) {
+                hwnd = other;
+                bring_to_front(hwnd);
+                pause(0.8, config_path, started)?;
+            }
+        }
+        let Some(rect) = hwnd_rect(hwnd) else {
+            return Err("Finestra di Spotify non trovata dopo la ricerca.".to_owned());
+        };
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
+        // Le parole con almeno due lettere (l'OCR può leggere «1v1» come «ivi»).
+        for attempt in 0..2 {
+            let lines = ocr_lines(rect.left, rect.top, width, height, config_path, started)?;
+            let screen = fold(
+                &lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            let mut wanted = 0usize;
+            let mut found = 0usize;
+            for token in name_tokens(name) {
+                let letters = token.chars().filter(|ch| ch.is_alphabetic()).count();
+                if token.chars().count() < 3 || letters < 2 {
+                    continue;
+                }
+                wanted += 1;
+                if screen.contains(&token) {
+                    found += 1;
+                }
+            }
+            if wanted == 0 || found == wanted {
+                break;
+            }
+            if attempt == 1 {
+                return Err(format!(
+                    "Playlist «{name}» non trovata su Spotify: controlla il nome."
+                ));
+            }
+            pause(0.6, config_path, started)?;
+        }
+        // 4. Clic sul pulsante di riproduzione, relativo alla finestra.
+        let dx = (width * PLAY_BUTTON_X_PER_MILLE / 1000).min((width - 10).max(1));
+        let dy = (height * PLAY_BUTTON_Y_PER_MILLE / 1000).min((height - 10).max(1));
+        click_at(rect.left + dx, rect.top + dy, config_path, started)?;
+        // 5. Conferma che Spotify stia suonando.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if stop_requested(config_path, started) {
+                return Err(stopped_message());
+            }
+            if let Ok(meta) = crate::media_windows::metadata() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&meta) {
+                    if value.get("status").and_then(|value| value.as_str()) == Some("Playing") {
+                        let title = value
+                            .get("title")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("");
+                        if title.is_empty() {
+                            return Ok(format!("Playlist «{name}» avviata su Spotify."));
+                        }
+                        return Ok(format!(
+                            "Playlist «{name}» avviata su Spotify: {title}."
+                        ));
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Ho aperto la playlist «{name}», ma Spotify non risulta in riproduzione."
+                ));
+            }
+            pause(0.4, config_path, started)?;
+        }
+    }
 
     fn open_app(name: &str) -> Result<String, String> {
         let raw = strip_article(name);
@@ -1683,6 +1938,7 @@ Remove-Item $path -ErrorAction SilentlyContinue
                 let opened = open_url(url)?;
                 Ok(format!("Sito aperto: {opened}."))
             }
+            Action::PlayPlaylist { name } => play_playlist(name, config_path, started),
             Action::FocusWindow { title } => match focus_window(title, 8.0, config_path, started)? {
                 Some(found) => Ok(format!("Finestra in primo piano: {found}.")),
                 None => Err(format!("Finestra non trovata: {title}.")),
@@ -1915,6 +2171,69 @@ mod tests {
         assert_eq!(parse("Ferma").unwrap().action, Action::Stop);
         assert!(parse("Che tempo fa a Roma?").is_none());
         assert!(parse("spiegami la fotosintesi").is_none());
+    }
+
+    #[test]
+    fn parses_spotify_playlist_commands() {
+        let expected = Action::PlayPlaylist {
+            name: "1v1 gay fight".to_owned(),
+        };
+        for phrase in [
+            "riproduci la playlist 1v1 gay fight su spotify",
+            "metti la playlist 1v1 gay fight su spotify",
+            "avvia la playlist 1v1 gay fight su spotify",
+            "riproduci la playlist 1v1 gay fight",
+            "play the playlist 1v1 gay fight on spotify",
+            "play playlist 1v1 gay fight on spotify",
+        ] {
+            assert_eq!(parse(phrase).unwrap().action, expected, "{phrase}");
+        }
+        assert_eq!(
+            parse("riproduci la playlist top 10 2024 su Spotify")
+                .unwrap()
+                .action,
+            Action::PlayPlaylist {
+                name: "top 10 2024".to_owned()
+            }
+        );
+        assert_eq!(
+            parse("metti la playlist \"Chill Mix\" su spotify")
+                .unwrap()
+                .action,
+            Action::PlayPlaylist {
+                name: "Chill Mix".to_owned()
+            }
+        );
+        // I comandi di sempre rispondono come prima.
+        assert_eq!(
+            parse("apri spotify").unwrap().action,
+            Action::OpenApp {
+                name: "spotify".to_owned()
+            }
+        );
+        assert_eq!(parse("premi ctrl+k").unwrap().action, Action::PressKey { combo: "ctrl+k".to_owned() });
+    }
+
+    #[test]
+    fn playlist_without_name_reports_a_clear_error() {
+        for phrase in [
+            "riproduci la playlist",
+            "riproduci la playlist su spotify",
+            "play the playlist on spotify",
+        ] {
+            assert_eq!(
+                parse(phrase).unwrap().action,
+                Action::PlayPlaylist {
+                    name: String::new()
+                },
+                "{phrase}"
+            );
+        }
+        let config = temp_config("playlist-vuota");
+        let request = parse("riproduci la playlist").unwrap();
+        let error = execute(&request, &config).unwrap_err();
+        assert!(error.contains("nome della playlist"), "{error}");
+        let _ = std::fs::remove_file(log_path(&config));
     }
 
     #[test]
