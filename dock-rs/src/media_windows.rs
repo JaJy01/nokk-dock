@@ -110,6 +110,7 @@ if ($null -eq $session) {
     artist = $props.Artist
     title = $props.Title
     album = $props.AlbumTitle
+    app = $session.SourceAppUserModelId
     position = [math]::Round($timeline.Position.TotalSeconds, 2)
     duration = [math]::Round($timeline.EndTime.TotalSeconds, 2)
     art = $art

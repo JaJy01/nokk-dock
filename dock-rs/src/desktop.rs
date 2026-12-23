@@ -697,6 +697,9 @@ fn run_action(action: &Action, config_path: &Path, started: u128) -> Result<Stri
             pause(seconds, config_path, started)?;
             Ok(format!("Aspettato {seconds:.1} secondi."))
         }
+        Action::PlayPlaylist { name } if name.trim().is_empty() => {
+            Err("Indica il nome della playlist da riprodurre su Spotify.".to_owned())
+        }
         #[cfg(windows)]
         _ => win::run(action, config_path, started),
         #[cfg(not(windows))]
@@ -871,6 +874,94 @@ fn drop_preview_lines(lines: &[OcrLine]) -> Vec<OcrLine> {
         .collect()
 }
 
+// ---------------------------------------------------------------- Spotify
+
+/// Vero se il campo «app» dei metadati media indica Spotify.
+#[allow(dead_code)]
+fn is_spotify_app(app: &str) -> bool {
+    app.to_lowercase().contains("spotify")
+}
+
+/// Esito della verifica che i media in riproduzione siano di Spotify.
+#[derive(Clone, Debug, PartialEq)]
+enum PlaybackState {
+    SpotifyPlaying(String),
+    OtherApp(String),
+    NoSpotify,
+    NotPlaying,
+}
+
+/// Legge i metadati media (JSON) e dice se sta suonando Spotify.
+/// `spotify_window_active` è il ripiego quando i metadati non hanno il campo
+/// «app»: vale solo se la finestra in primo piano è di `spotify.exe`.
+#[allow(dead_code)]
+fn spotify_playback(meta: &str, spotify_window_active: bool) -> PlaybackState {
+    let Ok(value) = serde_json::from_str::<Value>(meta.trim()) else {
+        return PlaybackState::NotPlaying;
+    };
+    if value.get("status").and_then(Value::as_str) != Some("Playing") {
+        return PlaybackState::NotPlaying;
+    }
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let app = value
+        .get("app")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !app.is_empty() {
+        if is_spotify_app(app) {
+            PlaybackState::SpotifyPlaying(title)
+        } else {
+            PlaybackState::OtherApp(app.to_owned())
+        }
+    } else if spotify_window_active {
+        PlaybackState::SpotifyPlaying(title)
+    } else {
+        PlaybackState::NoSpotify
+    }
+}
+
+/// Centro del pulsante «Riproduci»/«Play» trovato dall'OCR nella pagina
+/// della playlist. `None` se non c'è: allora si usa la posizione proporzionale.
+#[allow(dead_code)]
+fn play_button_line(lines: &[OcrLine]) -> Option<(i32, i32)> {
+    let mut best: Option<(i32, i32, i32, i32)> = None; // (punteggio, -y, centro x, centro y)
+    for line in lines {
+        let folded = fold(&line.text);
+        let cleaned: String = folded
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+            .collect();
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let score = if words.len() == 1 && matches!(words[0], "riproduci" | "play") {
+            2
+        } else if matches!(words[0], "riproduci" | "play")
+            && words.len() <= 3
+            && words[1..]
+                .iter()
+                .all(|word| matches!(*word, "playlist" | "ora" | "il" | "la" | "the" | "now"))
+        {
+            1
+        } else {
+            continue;
+        };
+        let cx = (line.x1 + line.x2) / 2;
+        let cy = (line.y1 + line.y2) / 2;
+        let candidate = (score, -line.y1, cx, cy);
+        if best.map_or(true, |current| candidate > current) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, cx, cy)| (cx, cy))
+}
+
 // ---------------------------------------------------------------- Windows
 
 #[cfg(windows)]
@@ -883,7 +974,8 @@ mod win {
 
     use super::{
         base_name, display_name, drop_preview_lines, fold, name_score, name_tokens, pause,
-        stop_requested, stopped_message, strip_article, Action, OcrLine,
+        play_button_line, spotify_playback, stop_requested, stopped_message, strip_article,
+        Action, OcrLine, PlaybackState,
     };
     use std::path::Path;
 
@@ -1148,6 +1240,16 @@ mod win {
         }
     }
 
+    /// Vero se la finestra in primo piano appartiene a `spotify.exe`.
+    fn foreground_is_spotify() -> bool {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            process_file_name(pid).as_deref() == Some("spotify.exe")
+        }
+    }
+
     fn hwnd_rect(hwnd: Hwnd) -> Option<Rect> {
         let mut rect = Rect {
             left: 0,
@@ -1397,8 +1499,9 @@ mod win {
         let width = (rect.right - rect.left).max(1);
         let height = (rect.bottom - rect.top).max(1);
         // Le parole con almeno due lettere (l'OCR può leggere «1v1» come «ivi»).
+        let mut lines = Vec::new();
         for attempt in 0..2 {
-            let lines = ocr_lines(rect.left, rect.top, width, height, config_path, started)?;
+            lines = ocr_lines(rect.left, rect.top, width, height, config_path, started)?;
             let screen = fold(
                 &lines
                     .iter()
@@ -1428,39 +1531,59 @@ mod win {
             }
             pause(0.6, config_path, started)?;
         }
-        // 4. Clic sul pulsante di riproduzione, relativo alla finestra.
-        let dx = (width * PLAY_BUTTON_X_PER_MILLE / 1000).min((width - 10).max(1));
-        let dy = (height * PLAY_BUTTON_Y_PER_MILLE / 1000).min((height - 10).max(1));
-        click_at(rect.left + dx, rect.top + dy, config_path, started)?;
-        // 5. Conferma che Spotify stia suonando.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if stop_requested(config_path, started) {
-                return Err(stopped_message());
+        // 4. Clic sul pulsante di riproduzione: prima il pulsante trovato
+        //    dall'OCR («Riproduci»/«Play»), poi la posizione proporzionale.
+        let click = match play_button_line(&lines) {
+            Some(point) => point,
+            None => {
+                let dx = (width * PLAY_BUTTON_X_PER_MILLE / 1000).min((width - 10).max(1));
+                let dy = (height * PLAY_BUTTON_Y_PER_MILLE / 1000).min((height - 10).max(1));
+                (rect.left + dx, rect.top + dy)
             }
-            if let Ok(meta) = crate::media_windows::metadata() {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&meta) {
-                    if value.get("status").and_then(|value| value.as_str()) == Some("Playing") {
-                        let title = value
-                            .get("title")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("");
-                        if title.is_empty() {
-                            return Ok(format!("Playlist «{name}» avviata su Spotify."));
+        };
+        // 5. Conferma che Spotify stia suonando. Se il clic non avvia la
+        //    riproduzione, riprova una volta sulla stessa posizione.
+        let mut other_app: Option<String> = None;
+        for attempt in 0..2 {
+            click_at(click.0, click.1, config_path, started)?;
+            let wait = if attempt == 0 { 2.5 } else { 5.0 };
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs_f32(wait);
+            loop {
+                if stop_requested(config_path, started) {
+                    return Err(stopped_message());
+                }
+                if let Ok(meta) = crate::media_windows::metadata() {
+                    match spotify_playback(&meta, foreground_is_spotify()) {
+                        PlaybackState::SpotifyPlaying(title) => {
+                            if title.is_empty() {
+                                return Ok(format!("Playlist «{name}» avviata su Spotify."));
+                            }
+                            return Ok(format!(
+                                "Playlist «{name}» avviata su Spotify: {title}."
+                            ));
                         }
-                        return Ok(format!(
-                            "Playlist «{name}» avviata su Spotify: {title}."
-                        ));
+                        PlaybackState::OtherApp(app) => other_app = Some(app),
+                        PlaybackState::NoSpotify | PlaybackState::NotPlaying => {}
                     }
                 }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                pause(0.6, config_path, started)?;
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "Ho aperto la playlist «{name}», ma Spotify non risulta in riproduzione."
-                ));
+            if attempt == 0 {
+                pause(0.3, config_path, started)?;
             }
-            pause(0.4, config_path, started)?;
         }
+        if let Some(app) = other_app {
+            return Err(format!(
+                "Playlist «{name}» non avviata: i media in riproduzione sono di «{app}», non di Spotify."
+            ));
+        }
+        Err(format!(
+            "Ho aperto la playlist «{name}» e cliccato su Riproduci, ma Spotify non risulta in riproduzione."
+        ))
     }
 
     fn open_app(name: &str) -> Result<String, String> {
@@ -2234,6 +2357,77 @@ mod tests {
         let error = execute(&request, &config).unwrap_err();
         assert!(error.contains("nome della playlist"), "{error}");
         let _ = std::fs::remove_file(log_path(&config));
+    }
+
+    #[test]
+    fn play_button_is_found_by_ocr_text() {
+        let line = |x1: i32, y1: i32, x2: i32, y2: i32, text: &str| OcrLine {
+            x1,
+            y1,
+            x2,
+            y2,
+            text: text.to_owned(),
+        };
+        // Pulsante italiano «Riproduci».
+        let lines = vec![
+            line(0, 0, 200, 30, "Playlist"),
+            line(100, 400, 190, 430, "Riproduci"),
+            line(0, 600, 300, 630, "Brano con play nel titolo"),
+        ];
+        assert_eq!(play_button_line(&lines), Some((145, 415)));
+        // Pulsante inglese «Play».
+        let lines = vec![
+            line(0, 0, 200, 30, "Playlist"),
+            line(80, 350, 120, 370, "Play"),
+        ];
+        assert_eq!(play_button_line(&lines), Some((100, 360)));
+        // La parola «Playlist» da sola non è il pulsante.
+        let lines = vec![line(0, 0, 200, 30, "Playlist")];
+        assert_eq!(play_button_line(&lines), None);
+        // Preferisce il pulsante esatto a una riga più lunga che inizia con «Play».
+        let lines = vec![
+            line(0, 100, 200, 120, "Play playlist"),
+            line(50, 300, 90, 320, "Play"),
+        ];
+        assert_eq!(play_button_line(&lines), Some((70, 310)));
+        assert_eq!(play_button_line(&[]), None);
+    }
+
+    #[test]
+    fn playback_counts_only_spotify_as_started() {
+        let spotify_meta = r#"{"status":"Playing","app":"Spotify.exe","title":"Brano"}"#;
+        assert_eq!(
+            spotify_playback(spotify_meta, false),
+            PlaybackState::SpotifyPlaying("Brano".to_owned())
+        );
+        // Anche l'identificativo del pacchetto Spotify va bene.
+        let store_meta = r#"{"status":"Playing","app":"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify","title":""}"#;
+        assert_eq!(
+            spotify_playback(store_meta, false),
+            PlaybackState::SpotifyPlaying(String::new())
+        );
+        // Un'altra app in riproduzione non vale come playlist avviata.
+        let other_meta = r#"{"status":"Playing","app":"chrome.exe","title":"Video"}"#;
+        assert_eq!(
+            spotify_playback(other_meta, false),
+            PlaybackState::OtherApp("chrome.exe".to_owned())
+        );
+        assert_eq!(
+            spotify_playback(other_meta, true),
+            PlaybackState::OtherApp("chrome.exe".to_owned())
+        );
+        // Senza campo «app» conta solo la finestra Spotify in primo piano.
+        let no_app = r#"{"status":"Playing","title":"Brano"}"#;
+        assert_eq!(
+            spotify_playback(no_app, true),
+            PlaybackState::SpotifyPlaying("Brano".to_owned())
+        );
+        assert_eq!(spotify_playback(no_app, false), PlaybackState::NoSpotify);
+        // In pausa o senza metadati non risulta in riproduzione.
+        let paused = r#"{"status":"Paused","app":"Spotify.exe","title":"Brano"}"#;
+        assert_eq!(spotify_playback(paused, true), PlaybackState::NotPlaying);
+        assert_eq!(spotify_playback("{}", true), PlaybackState::NotPlaying);
+        assert_eq!(spotify_playback("non json", true), PlaybackState::NotPlaying);
     }
 
     #[test]
