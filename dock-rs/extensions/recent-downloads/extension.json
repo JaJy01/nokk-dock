@@ -1,0 +1,26 @@
+{
+  "name": "recent-downloads",
+  "title": "Download recenti",
+  "description": "Elenca i file scaricati di recente e apre la cartella Download",
+  "version": "1.0.0",
+  "icon": "DL",
+  "script": "recent-downloads.ps1",
+  "commands": [
+    {
+      "name": "recent",
+      "title": "File scaricati di recente",
+      "description": "Elenca gli ultimi file nella cartella Download",
+      "keywords": ["download", "file", "recenti", "scaricati"],
+      "icon": "DL",
+      "confirm": false
+    },
+    {
+      "name": "folder",
+      "title": "Apri la cartella Download",
+      "description": "Apre Download con Esplora file",
+      "keywords": ["download", "cartella", "apri"],
+      "icon": "DL",
+      "confirm": false
+    }
+  ]
+}

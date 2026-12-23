@@ -541,6 +541,10 @@ pub struct Dock {
     voice_test: Option<Arc<Mutex<VoiceTest>>>,
     /// In attesa dei tasti per la scorciatoia del launcher.
     hotkey_capture: bool,
+    /// Estensioni lette nella scheda Impostazioni.
+    extensions: Vec<crate::extensions::Extension>,
+    extensions_loaded: bool,
+    ext_remove_pending: Option<String>,
 }
 
 impl Dock {
@@ -610,6 +614,9 @@ impl Dock {
             mics_loaded: false,
             voice_test: None,
             hotkey_capture: false,
+            extensions: Vec::new(),
+            extensions_loaded: false,
+            ext_remove_pending: None,
         }
     }
 
@@ -2271,6 +2278,136 @@ impl Dock {
                     .size(9.0)
                     .color(palette.muted),
                 );
+                // Estensioni del launcher: cartella, elenco, abilita/disabilita,
+                // ricarica, rimozione e README.
+                ui.add_space(2.0);
+                ui.label(RichText::new("Estensioni").size(10.5).color(palette.muted));
+                let ext_dir = crate::extensions::extensions_dir(&self.config_path);
+                let ext_cfg = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                if !self.extensions_loaded {
+                    self.extensions = crate::extensions::discover_extensions(&ext_dir, &ext_cfg.disabled);
+                    self.extensions_loaded = true;
+                }
+                ui.horizontal(|ui| {
+                    if chip(ui, "Apri cartella", false, &palette) {
+                        crate::extensions::ensure_readme(&ext_dir);
+                        match crate::extensions::open_path(&ext_dir) {
+                            Ok(()) => {
+                                self.notice = Some(format!("Estensioni: {}", ext_dir.display()))
+                            }
+                            Err(error) => self.notice = Some(format!("Estensioni: {error}")),
+                        }
+                    }
+                    if chip(ui, "Ricarica", false, &palette) {
+                        let cfg = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                        let found = crate::extensions::discover_extensions(&ext_dir, &cfg.disabled);
+                        crate::extensions::save_cache(
+                            &crate::extensions::cache_path(&self.config_path),
+                            &found,
+                        );
+                        let errors = found.iter().filter(|ext| ext.error.is_some()).count();
+                        let total = found.len();
+                        self.extensions = found;
+                        self.extensions_loaded = true;
+                        self.ext_remove_pending = None;
+                        self.notice = Some(if errors == 0 {
+                            format!("Estensioni ricaricate: {total}")
+                        } else {
+                            format!("Estensioni ricaricate: {total} ({errors} con errori)")
+                        });
+                    }
+                    if chip(ui, "Apri README", false, &palette) {
+                        crate::extensions::ensure_readme(&ext_dir);
+                        if let Err(error) =
+                            crate::extensions::open_path(&ext_dir.join("README.md"))
+                        {
+                            self.notice = Some(format!("README: {error}"));
+                        }
+                    }
+                });
+                self.size_slider(
+                    ui,
+                    "timeout estensioni (secondi)",
+                    "extensions",
+                    "timeout",
+                    ext_cfg.timeout as f32,
+                    3.0..=120.0,
+                );
+                ui.label(
+                    RichText::new(
+                        "Estensioni in una cartella accanto a dock.json (su Windows %APPDATA%\\NOKK\\extensions): manifest extension.json e uno script .ps1, .bat, .cmd, .exe o .py. Una cartella rotta compare come errore nel launcher senza fermarlo; il launcher si aggiorna da solo quando la cartella cambia.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                if self.extensions.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Nessuna estensione installata: copia gli esempi da dock-rs/extensions nella cartella e premi Ricarica.",
+                        )
+                        .size(9.0)
+                        .color(palette.muted),
+                    );
+                }
+                let extensions = self.extensions.clone();
+                for ext in &extensions {
+                    let title = format!("{} · v{}", ext.manifest.title, ext.manifest.version);
+                    ui.label(RichText::new(title).size(10.0).color(palette.text).strong());
+                    if let Some(error) = &ext.error {
+                        ui.label(
+                            RichText::new(format!("Errore: {error}"))
+                                .size(9.0)
+                                .color(palette.accent),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let enabled = ext.enabled;
+                        let label = if enabled { "Abilitata" } else { "Disabilitata" };
+                        if chip(ui, label, enabled, &palette) {
+                            crate::extensions::set_disabled(&mut self.root, &ext.id, !enabled);
+                            let cfg = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                            self.extensions =
+                                crate::extensions::discover_extensions(&ext_dir, &cfg.disabled);
+                            self.save();
+                            self.ext_remove_pending = None;
+                        }
+                        let readme = ext.dir.join("README.md");
+                        if readme.is_file() && chip(ui, "README", false, &palette) {
+                            if let Err(error) = crate::extensions::open_path(&readme) {
+                                self.notice = Some(format!("README: {error}"));
+                            }
+                        }
+                        let pending = self.ext_remove_pending.as_deref() == Some(ext.id.as_str());
+                        let label = if pending {
+                            "Conferma rimozione"
+                        } else {
+                            "Rimuovi"
+                        };
+                        if chip(ui, label, pending, &palette) {
+                            if pending {
+                                match std::fs::remove_dir_all(&ext.dir) {
+                                    Ok(()) => {
+                                        self.notice =
+                                            Some(format!("Estensione rimossa: {}", ext.id))
+                                    }
+                                    Err(error) => {
+                                        self.notice = Some(format!(
+                                            "Rimozione non riuscita ({error})."
+                                        ))
+                                    }
+                                }
+                                self.ext_remove_pending = None;
+                                let cfg = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                                self.extensions = crate::extensions::discover_extensions(
+                                    &ext_dir,
+                                    &cfg.disabled,
+                                );
+                            } else {
+                                self.ext_remove_pending = Some(ext.id.clone());
+                            }
+                        }
+                    });
+                }
                 ui.add_space(2.0);
 
                 // Forma e posizione stanno in alto: sono le prime cose da

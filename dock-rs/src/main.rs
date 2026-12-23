@@ -18,6 +18,7 @@ mod capture;
 mod data;
 mod desktop;
 mod dock;
+mod extensions;
 mod launcher;
 mod native;
 mod power;

@@ -1,8 +1,8 @@
 # Dock di NOKK — Rust
 
-La barra in stile notch, il launcher in stile Raycast e la finestra «Chiedi a
-NOKK», scritti in Rust con `egui`/`eframe`, senza Python: leggono `dock.json`,
-interrogano l'API di NOKK e disegnano tutto da sole.
+La barra in stile notch, il launcher in stile Raycast con le estensioni e la
+finestra «Chiedi a NOKK», scritti in Rust con `egui`/`eframe`, senza Python:
+leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
@@ -291,6 +291,38 @@ Comandi del primo giro:
   «Apri come testo» lo apre in un file temporaneo.
 - **Controllo del desktop** (se acceso in Impostazioni): leggi schermo (OCR),
   apri Blocco note, elenca finestre, scrivi testo, ferma l'azione.
+- **Estensioni**: i comandi delle estensioni installate compaiono nella sezione
+  «Estensioni» (vedi sotto).
+
+## Estensioni
+
+Le estensioni aggiungono comandi al launcher. Ognuna è una cartella in
+`%APPDATA%\NOKK\extensions\<nome>\` (su Linux `~/.config/nokk/extensions/`)
+con `extension.json` (nome, titolo, descrizione, versione, icona e comandi con
+nome, titolo, descrizione, parole chiave, icona, conferma) e uno script tra
+`.ps1`, `.bat`, `.cmd`, `.exe`, `.py`. Il launcher legge la cartella all'avvio,
+la controlla ogni secondo (con cache `extensions-cache.json`) e si aggiorna da
+solo quando cambia; in Impostazioni → Estensioni ci sono «Apri cartella»,
+«Ricarica», abilita/disabilita, «Rimuovi» e «Apri README». Una cartella rotta
+(manifest non valido, script mancante, errore nello script) non ferma il
+launcher: l'errore compare come risultato e si può copiare.
+
+Lo script parte con `NOKK_EXTENSION_DIR`, `NOKK_EXTENSION_COMMAND` e
+`NOKK_LAUNCHER_QUERY`; scrive il risultato su `stdout` e gli errori su `stderr`.
+Il timeout è configurabile (comando, estensione o `extensions.timeout` in
+`dock.json`, default 15 secondi) e allo scadere il processo viene terminato.
+
+- **Testo semplice**: tutto `stdout` diventa un risultato unico (Invio lo copia).
+- **Elenco navigabile**: una riga JSON per voce con `title`, `subtitle`, `icon` e
+  `action` (`command` per eseguire un altro comando dell'estensione, `url`, `open`
+  per file/cartelle, `copy`). Il launcher mostra le voci come risultati da
+tastiera; Esc torna alla lista precedente.
+
+Tutti i dettagli (manifest, protocollo, come scrivere un'estensione) sono in
+[`extensions/README.md`](extensions/README.md). Nel repository ci sono tre
+esempi in `extensions/`: `recent-downloads` (file scaricati di recente),
+`web-info` (Wikipedia, servizio web pubblico) e `quick-links` (elenco
+navigabile con cartelle, siti, copia testo e comando successivo).
 
 ## Impostazioni
 
@@ -308,6 +340,7 @@ subito e finisce in `dock.json`.
 | Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
 | Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vive nella dock e funziona senza server NOKK: screenshot e OCR, mouse, tastiera, app, finestre e WhatsApp. Insieme ci sono il pulsante «Ferma» (arresto immediato) e l'elenco delle ultime azioni (`desktop-log.json`); vale subito, anche a finestra «Chiedi a NOKK» già aperta |
 | Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`; sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
+| Estensioni | `extensions.disabled` (id delle estensioni disabilitate) e `extensions.timeout` (secondi massimi, 3–120); «Apri cartella», «Ricarica», «Apri README», elenco con abilita/disabilita, «Rimuovi» (chiede conferma) e stato di errore visibile |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
 | Dimensioni | `theme.radius` e `layout.*`: angoli, larghezza e altezza della pillola e del pannello, margine trasparente |
@@ -398,6 +431,10 @@ configurazione del dock.
     "animate": true,
     "transparent": true
   },
+  "extensions": {
+    "disabled": [],
+    "timeout": 15
+  },
   "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk"]
 }
 ```
@@ -436,6 +473,8 @@ play) prende il colore — fra testo e sfondo — che contrasta di più.
 | `launcher.animate` | `true` | animazione di apertura del launcher |
 | `launcher.transparent` | `true` | finestra trasparente con angoli arrotondati e ombra: spenta, resta un rettangolo pieno |
 | `launcher.recent` | vuoto | id dei comandi usati di recente (massimo 12), scritti dal launcher per far salire i più usati |
+| `extensions.disabled` | vuoto | id (nomi delle cartelle) delle estensioni disabilitate |
+| `extensions.timeout` | `15` | secondi massimi di attesa per uno script di estensione (1–120); un manifest o un comando può indicare il suo `timeout` |
 | `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`; `settings` non è elencabile) |
 
 Se il file manca o è corrotto si usano i default e la finestra mostra «Chiave API
@@ -489,6 +528,8 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/main.rs` | scelta fra barra e finestra di richiesta (`--ask-window`) |
 | `src/dock.rs` | barra: pillola compatta, pannello a schede, icone, tema |
 | `src/launcher.rs` | launcher in stile Raycast: fuzzy, registro comandi, calcolatrice, app Start Menu, comandi di sistema, azioni con Tab |
+| `src/extensions.rs` | estensioni: manifest `extension.json`, scoperta e cache, esecuzione con ambiente dedicato e timeout, protocollo di output |
+| `extensions/` | README delle estensioni e tre esempi pronti (`recent-downloads`, `web-info`, `quick-links`) |
 | `src/data.rs` | snapshot periodico: musica, meteo, appunti, batteria, formati italiani |
 | `src/ask.rs` | finestra egui: barra della domanda, allegati, cattura, conversazione, footer |
 | `src/capture.rs` | cattura dello schermo con gli strumenti di sistema e riduzione dello scatto |
@@ -504,12 +545,15 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centonove test coprono la parte senza interfaccia: indirizzi di `/power` e
+Centoventitré test coprono la parte senza interfaccia: indirizzi di `/power` e
 permesso del pannello impostazioni, launcher (fuzzy con ordine, punteggio ed
 evidenziazione; parsing di «chiedi», ricerca web, playlist e «apri app»;
 calcolatrice che accetta espressioni valide e rifiuta input strani; comandi di
 sistema isolati e provati anche per Windows; app `.lnk` con cache; recenti in
-`dock.json`; pannello azioni; scorciatoia), lettura del file di
+`dock.json`; pannello azioni; scorciatoia; comandi e errori delle estensioni),
+estensioni (parsing del manifest, scoperta con estensioni rotte, cache e
+impronta, ambiente e stdout/stderr, protocollo JSON e testo, timeout che termina
+il processo, README), lettura del file di
 configurazione (compresi microfono e sensibilità della voce, `voice.enabled`,
 `nokk.desktop`, i livelli di soglia, il ritorno al microfono predefinito
 quando quello scelto non c'è e il riconoscimento di «hey nokk» anche come

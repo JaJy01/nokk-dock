@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 
 use crate::desktop::{self, DesktopMode};
 use crate::dock::Palette;
+use crate::extensions::{
+    self, Extension, ExtensionItem, ExtensionItemAction, ExtensionOutput, ExtensionsConfig,
+};
 
 pub const SECTION: &str = "launcher";
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
@@ -1214,6 +1217,13 @@ pub enum CmdAction {
     OpenFolder { folder: String },
     RunAsAdmin { target: AdminTarget },
     OpenAsText { text: String },
+    OpenPath { path: String },
+    ExtensionRun {
+        extension_id: String,
+        command: String,
+        title: String,
+        query: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1590,6 +1600,18 @@ pub fn build_results(
     apps: &[AppEntry],
     clipboard: Option<&str>,
 ) -> Vec<ResultItem> {
+    build_results_with_extensions(query, root, apps, clipboard, &[])
+}
+
+/// Come `build_results`, con i comandi delle estensioni abilitate e gli
+/// eventuali errori delle estensioni rotte (mostrati come risultati).
+pub fn build_results_with_extensions(
+    query: &str,
+    root: &Value,
+    apps: &[AppEntry],
+    clipboard: Option<&str>,
+    extensions: &[Extension],
+) -> Vec<ResultItem> {
     let raw = query.trim();
     let recent = recent_ids(root);
     let recent_index = |id: &str| recent.iter().position(|entry| entry == id);
@@ -1633,6 +1655,77 @@ pub fn build_results(
             items.push(item);
         }
         order += 1;
+    }
+
+    for extension in extensions {
+        if !extension.enabled {
+            continue;
+        }
+        if let Some(error) = &extension.error {
+            let id = format!("ext-error:{}", extension.id);
+            let id_text = extension.id.as_str();
+            let command = Command {
+                id: id.clone(),
+                title: format!("Estensione non valida: {}", extension.id),
+                subtitle: error.clone(),
+                icon: "!".to_owned(),
+                category: "Estensioni".to_owned(),
+                keywords: words(&[id_text, "estensioni", "errore"]),
+                action: CmdAction::CopyText {
+                    text: error.clone(),
+                },
+                secondary: Vec::new(),
+                copy: Some(error.clone()),
+                folder: Some(extension.dir.to_string_lossy().to_string()),
+                admin: None,
+                needs_confirm: false,
+            };
+            if let Some(item) = command.into_result(order, recent_index(&id), &effective) {
+                items.push(item);
+            }
+            order += 1;
+            continue;
+        }
+        for definition in &extension.manifest.commands {
+            let id = format!("ext:{}:{}", extension.id, definition.name);
+            let subtitle = if definition.description.trim().is_empty() {
+                format!("Estensione · {}", extension.manifest.title)
+            } else {
+                format!("{} · {}", extension.manifest.title, definition.description)
+            };
+            let mut keywords = definition.keywords.clone();
+            keywords.push(extension.manifest.title.clone());
+            keywords.push(extension.manifest.name.clone());
+            keywords.push("estensione".to_owned());
+            keywords.push("estensioni".to_owned());
+            let command = Command {
+                id: id.clone(),
+                title: definition.title.clone(),
+                subtitle,
+                icon: if definition.icon.trim().is_empty() {
+                    extension.manifest.icon.clone()
+                } else {
+                    definition.icon.clone()
+                },
+                category: "Estensioni".to_owned(),
+                keywords,
+                action: CmdAction::ExtensionRun {
+                    extension_id: extension.id.clone(),
+                    command: definition.name.clone(),
+                    title: definition.title.clone(),
+                    query: raw.to_owned(),
+                },
+                secondary: Vec::new(),
+                copy: None,
+                folder: Some(extension.dir.to_string_lossy().to_string()),
+                admin: None,
+                needs_confirm: definition.confirm,
+            };
+            if let Some(item) = command.into_result(order, recent_index(&id), &effective) {
+                items.push(item);
+            }
+            order += 1;
+        }
     }
 
     let mut explicit_web = false;
@@ -1900,6 +1993,101 @@ pub fn panel_actions(item: &ResultItem) -> Vec<PanelAction> {
     list
 }
 
+fn extension_error_item(message: &str) -> ExtensionItem {
+    ExtensionItem {
+        title: "Errore dell'estensione".to_owned(),
+        subtitle: message.to_owned(),
+        icon: "!".to_owned(),
+        action: ExtensionItemAction::Copy {
+            text: message.to_owned(),
+        },
+    }
+}
+
+fn extension_text_item(title: &str, text: &str) -> ExtensionItem {
+    let clean = text.trim();
+    if clean.is_empty() {
+        ExtensionItem {
+            title: title.to_owned(),
+            subtitle: "Nessun risultato.".to_owned(),
+            icon: "EX".to_owned(),
+            action: ExtensionItemAction::None,
+        }
+    } else {
+        ExtensionItem {
+            title: title.to_owned(),
+            subtitle: one_line(clean, 120),
+            icon: "EX".to_owned(),
+            action: ExtensionItemAction::Copy {
+                text: clean.to_owned(),
+            },
+        }
+    }
+}
+
+/// Trasforma le voci stampate da un'estensione in risultati del launcher.
+pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -> Vec<ResultItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let icon = if item.icon.trim().is_empty() {
+                "EX".to_owned()
+            } else {
+                item.icon.clone()
+            };
+            let (action, copy) = match &item.action {
+                ExtensionItemAction::Command { command, query } => (
+                    CmdAction::ExtensionRun {
+                        extension_id: extension_id.to_owned(),
+                        command: command.clone(),
+                        title: item.title.clone(),
+                        query: query.clone(),
+                    },
+                    Some(item.title.clone()),
+                ),
+                ExtensionItemAction::Url { url } => (
+                    CmdAction::OpenUrl { url: url.clone() },
+                    Some(url.clone()),
+                ),
+                ExtensionItemAction::OpenFile { path } => (
+                    CmdAction::OpenPath { path: path.clone() },
+                    Some(path.clone()),
+                ),
+                ExtensionItemAction::Copy { text } => (
+                    CmdAction::CopyText { text: text.clone() },
+                    Some(text.clone()),
+                ),
+                ExtensionItemAction::None => (
+                    CmdAction::CopyText {
+                        text: item.title.clone(),
+                    },
+                    Some(item.title.clone()),
+                ),
+            };
+            ResultItem {
+                id: format!("extitem:{extension_id}:{index}"),
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                icon,
+                category: "Risultati".to_owned(),
+                keywords: Vec::new(),
+                action,
+                secondary: Vec::new(),
+                copy,
+                folder: None,
+                admin: None,
+                needs_confirm: false,
+                title_hits: Vec::new(),
+                subtitle_hits: Vec::new(),
+                score: 0.0,
+                order: index,
+                recent: None,
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- esecuzione
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1910,6 +2098,13 @@ pub enum ExecOutcome {
     Stay(String),
     /// Serve una seconda conferma prima di eseguire.
     Confirm(String),
+    /// Elenco navigabile stampato da un'estensione.
+    List {
+        title: String,
+        extension_id: String,
+        command: String,
+        items: Vec<ExtensionItem>,
+    },
 }
 
 #[cfg(windows)]
@@ -2214,6 +2409,91 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 Err(message) => ExecOutcome::Stay(message),
             }
         }
+        CmdAction::OpenPath { path } => {
+            let path = path.trim();
+            if path.is_empty() {
+                return ExecOutcome::Stay("Percorso mancante.".to_owned());
+            }
+            let argv = open_url_command(path, platform);
+            match spawn_detached(&argv) {
+                Ok(()) => ExecOutcome::Close,
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::ExtensionRun {
+            extension_id,
+            command,
+            title,
+            query,
+        } => {
+            let config = ExtensionsConfig::from_file(config_path);
+            let dir = extensions::extensions_dir(config_path);
+            let extensions = extensions::discover_extensions(&dir, &config.disabled);
+            let list_error = |message: String| ExecOutcome::List {
+                title: title.clone(),
+                extension_id: extension_id.clone(),
+                command: command.clone(),
+                items: vec![extension_error_item(&message)],
+            };
+            let Some(extension) = extensions
+                .into_iter()
+                .find(|entry| entry.id == *extension_id)
+            else {
+                return list_error(format!("Estensione «{extension_id}» non trovata."));
+            };
+            if !extension.enabled {
+                return list_error(format!("L'estensione «{extension_id}» è disabilitata."));
+            }
+            if let Some(error) = &extension.error {
+                return list_error(error.clone());
+            }
+            let Some(definition) = extension
+                .manifest
+                .commands
+                .iter()
+                .find(|entry| entry.name == *command)
+            else {
+                return list_error(format!("Comando «{command}» non trovato nell'estensione."));
+            };
+            if definition.confirm && !confirmed {
+                return ExecOutcome::Confirm(format!(
+                    "Confermi «{}»? Premi di nuovo Invio per confermare, Esc per annullare.",
+                    definition.title
+                ));
+            }
+            let Some(script) = &extension.script else {
+                return list_error("Script dell'estensione mancante.".to_owned());
+            };
+            let seconds = definition
+                .timeout
+                .or(extension.manifest.timeout)
+                .unwrap_or(config.timeout)
+                .clamp(extensions::MIN_TIMEOUT, extensions::MAX_TIMEOUT);
+            let output = extensions::run_extension(
+                script,
+                &extension.dir,
+                &definition.name,
+                query,
+                Duration::from_secs(seconds),
+                platform,
+            );
+            let items = match extensions::interpret_output(&output, seconds) {
+                ExtensionOutput::List(items) if !items.is_empty() => items,
+                ExtensionOutput::List(_) => {
+                    vec![extension_text_item(&definition.title, "")]
+                }
+                ExtensionOutput::Text(text) => {
+                    vec![extension_text_item(&definition.title, &text)]
+                }
+                ExtensionOutput::Error(error) => vec![extension_error_item(&error)],
+            };
+            ExecOutcome::List {
+                title: definition.title.clone(),
+                extension_id: extension_id.clone(),
+                command: command.clone(),
+                items,
+            }
+        }
     }
 }
 
@@ -2233,6 +2513,27 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+type ExtFingerprint = (u64, Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
+fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|meta| meta.modified().ok())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ExtensionView {
+    title: String,
+    extension_id: String,
+    command: String,
+}
+
+#[derive(Clone, Debug)]
+struct ExtensionStackEntry {
+    view: Option<ExtensionView>,
+    query: String,
+    results: Vec<ResultItem>,
+    selected: usize,
+}
+
 struct LauncherApp {
     palette: Palette,
     config: LauncherConfig,
@@ -2245,6 +2546,14 @@ struct LauncherApp {
     selected: usize,
     apps: Vec<AppEntry>,
     apps_rx: Option<Receiver<Vec<AppEntry>>>,
+    extensions: Vec<Extension>,
+    extensions_dir: PathBuf,
+    extensions_cache: PathBuf,
+    extensions_fp: ExtFingerprint,
+    extensions_rx: Option<Receiver<(Vec<Extension>, ExtFingerprint)>>,
+    extensions_at: Instant,
+    ext_view: Option<ExtensionView>,
+    ext_stack: Vec<ExtensionStackEntry>,
     clipboard: Option<String>,
     clipboard_at: Instant,
     panel: bool,
@@ -2286,6 +2595,9 @@ impl LauncherApp {
             let _ = tx.send(scanned);
         });
         let clipboard = read_clipboard();
+        let extensions_dir = extensions::extensions_dir(&config_path);
+        let extensions_cache = extensions::cache_path(&config_path);
+        let extensions = extensions::load_cache(&extensions_cache);
         let stop_path = config_path.with_file_name("launcher.stop");
         let mut app = Self {
             palette,
@@ -2299,6 +2611,14 @@ impl LauncherApp {
             selected: 0,
             apps,
             apps_rx: Some(rx),
+            extensions,
+            extensions_dir,
+            extensions_cache,
+            extensions_fp: (u64::MAX, None, None),
+            extensions_rx: None,
+            extensions_at: Instant::now() - Duration::from_secs(1),
+            ext_view: None,
+            ext_stack: Vec::new(),
             clipboard,
             clipboard_at: Instant::now(),
             panel: false,
@@ -2321,11 +2641,12 @@ impl LauncherApp {
     }
 
     fn rebuild(&mut self, keep_id: Option<&str>) {
-        self.results = build_results(
+        self.results = build_results_with_extensions(
             &self.query,
             &self.root,
             &self.apps,
             self.clipboard.as_deref(),
+            &self.extensions,
         );
         self.last_query = self.query.clone();
         self.dirty = false;
@@ -2365,10 +2686,16 @@ impl LauncherApp {
         }
     }
 
-    fn remember(&mut self, id: &str) {
+    fn remember_id(&mut self, id: &str) {
         push_recent(&mut self.root, id);
         write_config(&self.config_path, &self.root);
-        self.rebuild(Some(id));
+    }
+
+    fn remember(&mut self, id: &str) {
+        self.remember_id(id);
+        if self.ext_view.is_none() {
+            self.rebuild(Some(id));
+        }
     }
 
     fn apply_outcome(
@@ -2404,6 +2731,36 @@ impl LauncherApp {
                 self.notice = Some(message);
                 self.notice_warn = true;
             }
+            ExecOutcome::List {
+                title,
+                extension_id,
+                command,
+                items,
+            } => {
+                if let Some(id) = item_id {
+                    self.remember_id(id);
+                }
+                self.ext_stack.push(ExtensionStackEntry {
+                    view: self.ext_view.clone(),
+                    query: self.query.clone(),
+                    results: self.results.clone(),
+                    selected: self.selected,
+                });
+                self.ext_view = Some(ExtensionView {
+                    title,
+                    extension_id: extension_id.clone(),
+                    command,
+                });
+                self.results = extension_items_to_results(&extension_id, &items);
+                self.selected = 0;
+                self.panel = false;
+                self.panel_selected = 0;
+                self.actions.clear();
+                self.pending_confirm = None;
+                self.notice = None;
+                self.notice_warn = false;
+                self.scroll_to_selected = true;
+            }
         }
     }
 
@@ -2429,6 +2786,20 @@ impl LauncherApp {
                 ctx.request_repaint();
                 return;
             }
+        }
+        if matches!(action, CmdAction::ExtensionRun { .. }) {
+            let action = action.clone();
+            let config_path = self.config_path.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let outcome = execute_action(&action, confirmed, &config_path);
+                let _ = tx.send(outcome);
+            });
+            self.pending_rx = Some((rx, item_id.map(str::to_owned)));
+            self.notice = Some("Eseguo il comando dell'estensione…".to_owned());
+            self.notice_warn = false;
+            ctx.request_repaint();
+            return;
         }
         let outcome = execute_action(&action, confirmed, &self.config_path);
         let id = item_id.map(str::to_owned);
@@ -2488,6 +2859,54 @@ impl LauncherApp {
                 self.dirty = true;
             }
         }
+        if self.extensions_at.elapsed() >= Duration::from_millis(300) {
+            self.extensions_at = Instant::now();
+            if self.extensions_rx.is_none() {
+                let fp = (
+                    extensions::folder_fingerprint(&self.extensions_dir),
+                    modified_time(&self.config_path),
+                    modified_time(&self.extensions_cache),
+                );
+                if fp != self.extensions_fp {
+                    let dir = self.extensions_dir.clone();
+                    let config_path = self.config_path.clone();
+                    let cache = self.extensions_cache.clone();
+                    let cfg = ExtensionsConfig::from_root(&self.root);
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let found = extensions::discover_extensions(&dir, &cfg.disabled);
+                        extensions::save_cache(&cache, &found);
+                        let fp = (
+                            extensions::folder_fingerprint(&dir),
+                            modified_time(&config_path),
+                            modified_time(&cache),
+                        );
+                        let _ = tx.send((found, fp));
+                    });
+                    self.extensions_rx = Some(rx);
+                }
+            }
+        }
+        let mut ext_got: Option<(Vec<Extension>, ExtFingerprint)> = None;
+        let mut ext_drop = false;
+        if let Some(rx) = &self.extensions_rx {
+            match rx.try_recv() {
+                Ok(value) => ext_got = Some(value),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => ext_drop = true,
+            }
+        }
+        if ext_drop {
+            self.extensions_rx = None;
+        }
+        if let Some((found, fp)) = ext_got {
+            self.extensions = found;
+            self.extensions_fp = fp;
+            self.extensions_rx = None;
+            if self.ext_view.is_none() {
+                self.dirty = true;
+            }
+        }
         if self.clipboard_at.elapsed() >= Duration::from_millis(1500) {
             self.clipboard_at = Instant::now();
             let fresh = read_clipboard();
@@ -2496,10 +2915,10 @@ impl LauncherApp {
                 self.dirty = true;
             }
         }
-        if self.query != self.last_query {
+        if self.ext_view.is_none() && self.query != self.last_query {
             self.dirty = true;
         }
-        if self.dirty {
+        if self.dirty && self.ext_view.is_none() {
             self.rebuild(None);
         }
 
@@ -2527,6 +2946,23 @@ impl LauncherApp {
             if self.panel {
                 self.panel = false;
                 ctx.request_repaint();
+            } else if self.ext_view.is_some() {
+                if let Some(previous) = self.ext_stack.pop() {
+                    self.ext_view = previous.view;
+                    self.query = previous.query;
+                    self.last_query = self.query.clone();
+                    self.results = previous.results;
+                    self.selected = previous.selected;
+                    self.dirty = false;
+                    self.panel = false;
+                    self.pending_confirm = None;
+                    self.notice = None;
+                    self.scroll_to_selected = true;
+                    ctx.request_repaint();
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -2779,16 +3215,28 @@ impl LauncherApp {
 
         let inner = panel.shrink2(Vec2::new(18.0, 12.0));
         let top = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 50.0));
-        if self.panel {
-            let title = self
-                .results
-                .get(self.selected)
-                .map(|item| format!("Azioni · {}", item.title))
-                .unwrap_or_else(|| "Azioni".to_owned());
+        if self.panel || self.ext_view.is_some() {
+            let (eyebrow, title) = if self.panel {
+                (
+                    "AZIONI".to_owned(),
+                    self.results
+                        .get(self.selected)
+                        .map(|item| format!("Azioni · {}", item.title))
+                        .unwrap_or_else(|| "Azioni".to_owned()),
+                )
+            } else {
+                (
+                    "ESTENSIONE".to_owned(),
+                    self.ext_view
+                        .as_ref()
+                        .map(|view| view.title.clone())
+                        .unwrap_or_else(|| "Estensione".to_owned()),
+                )
+            };
             ui.painter().text(
                 egui::pos2(top.left(), top.top() + 8.0),
                 Align2::LEFT_TOP,
-                "AZIONI",
+                eyebrow,
                 FontId::proportional(9.5),
                 palette.muted,
             );
@@ -2967,6 +3415,12 @@ impl LauncherApp {
                 ("Invio", "Esegui azione"),
                 ("Tab", "Torna"),
                 ("Esc", "Chiudi pannello"),
+            ]
+        } else if self.ext_view.is_some() {
+            vec![
+                ("Invio", "Esegui"),
+                ("Tab", "Azioni"),
+                ("Esc", "Indietro"),
             ]
         } else {
             vec![
@@ -3444,6 +3898,127 @@ mod tests {
         let clip_titles: Vec<&str> = clip_actions.iter().map(|action| action.title.as_str()).collect();
         assert!(clip_titles.contains(&"Apri come testo"));
         assert!(clip_titles.contains(&"Copia"));
+    }
+
+    #[test]
+    fn extension_commands_appear_and_broken_extensions_show_errors() {
+        use crate::extensions::{Extension, ExtensionCommand, Manifest};
+        let working = Extension {
+            id: "recent".to_owned(),
+            dir: PathBuf::from("/tmp/ext/recent"),
+            manifest: Manifest {
+                name: "recent".to_owned(),
+                title: "Download recenti".to_owned(),
+                description: String::new(),
+                version: "1.0.0".to_owned(),
+                icon: "DL".to_owned(),
+                script: Some("a.ps1".to_owned()),
+                timeout: None,
+                commands: vec![ExtensionCommand {
+                    name: "list".to_owned(),
+                    title: "File recenti".to_owned(),
+                    description: "Elenca i file".to_owned(),
+                    keywords: vec!["download".to_owned()],
+                    icon: "F".to_owned(),
+                    confirm: false,
+                    timeout: None,
+                }],
+            },
+            script: Some(PathBuf::from("/tmp/ext/recent/a.ps1")),
+            enabled: true,
+            error: None,
+        };
+        let broken = Extension {
+            id: "rotta".to_owned(),
+            dir: PathBuf::from("/tmp/ext/rotta"),
+            manifest: Manifest {
+                name: "rotta".to_owned(),
+                title: "rotta".to_owned(),
+                ..Manifest::default()
+            },
+            script: None,
+            enabled: true,
+            error: Some("Manca extension.json nella cartella.".to_owned()),
+        };
+        let disabled = Extension {
+            id: "spenta".to_owned(),
+            enabled: false,
+            ..working.clone()
+        };
+        let all = vec![working, broken, disabled];
+
+        let results = build_results_with_extensions("download", &json!({}), &[], None, &all);
+        let item = results.iter().find(|item| item.id == "ext:recent:list").unwrap();
+        assert_eq!(item.title, "File recenti");
+        assert_eq!(item.category, "Estensioni");
+        assert!(item.subtitle.contains("Download recenti"));
+        assert!(matches!(&item.action, CmdAction::ExtensionRun { extension_id, command, query, .. } if extension_id == "recent" && command == "list" && query == "download"));
+        assert_eq!(item.folder.as_deref(), Some("/tmp/ext/recent"));
+        assert!(!results.iter().any(|item| item.id == "ext:spenta:list"));
+
+        let broken_results = build_results_with_extensions("rotta", &json!({}), &[], None, &all);
+        let error_item = broken_results
+            .iter()
+            .find(|item| item.id == "ext-error:rotta")
+            .unwrap();
+        assert!(error_item.title.contains("Estensione non valida"));
+        assert_eq!(
+            error_item.copy.as_deref(),
+            Some("Manca extension.json nella cartella.")
+        );
+        assert!(matches!(error_item.action, CmdAction::CopyText { .. }));
+    }
+
+    #[test]
+    fn extension_items_become_navigable_results() {
+        let items = vec![
+            ExtensionItem {
+                title: "Dettagli".to_owned(),
+                subtitle: "Altro comando".to_owned(),
+                icon: "D".to_owned(),
+                action: ExtensionItemAction::Command {
+                    command: "dettagli".to_owned(),
+                    query: "oggi".to_owned(),
+                },
+            },
+            ExtensionItem {
+                title: "Sito".to_owned(),
+                subtitle: String::new(),
+                icon: String::new(),
+                action: ExtensionItemAction::Url {
+                    url: "https://example.com".to_owned(),
+                },
+            },
+            ExtensionItem {
+                title: "File".to_owned(),
+                subtitle: String::new(),
+                icon: "F".to_owned(),
+                action: ExtensionItemAction::OpenFile {
+                    path: "C:\\Temp\\a.txt".to_owned(),
+                },
+            },
+            ExtensionItem {
+                title: "Testo".to_owned(),
+                subtitle: String::new(),
+                icon: "C".to_owned(),
+                action: ExtensionItemAction::Copy {
+                    text: "ciao".to_owned(),
+                },
+            },
+        ];
+        let results = extension_items_to_results("ext-id", &items);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].id, "extitem:ext-id:0");
+        assert_eq!(results[0].category, "Risultati");
+        assert!(matches!(&results[0].action, CmdAction::ExtensionRun { extension_id, command, query, .. } if extension_id == "ext-id" && command == "dettagli" && query == "oggi"));
+        assert_eq!(results[0].copy.as_deref(), Some("Dettagli"));
+        assert_eq!(results[1].icon, "EX");
+        assert!(matches!(&results[1].action, CmdAction::OpenUrl { url } if url == "https://example.com"));
+        assert!(matches!(&results[2].action, CmdAction::OpenPath { path } if path == "C:\\Temp\\a.txt"));
+        assert!(matches!(&results[3].action, CmdAction::CopyText { text } if text == "ciao"));
+        assert_eq!(results[3].copy.as_deref(), Some("ciao"));
+        let actions = panel_actions(&results[1]);
+        assert!(actions.iter().any(|action| action.title == "Copia"));
     }
 
     #[test]

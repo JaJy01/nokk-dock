@@ -1,0 +1,19 @@
+{
+  "name": "web-info",
+  "title": "Wikipedia",
+  "description": "Interroga Wikipedia in italiano con il testo scritto nel launcher",
+  "version": "1.0.0",
+  "icon": "W",
+  "script": "web-info.ps1",
+  "timeout": 20,
+  "commands": [
+    {
+      "name": "wiki",
+      "title": "Cerca su Wikipedia",
+      "description": "Scrivi l'argomento dopo il comando, per esempio: wiki Roma",
+      "keywords": ["wikipedia", "wiki", "enciclopedia", "cerca", "web"],
+      "icon": "W",
+      "confirm": false
+    }
+  ]
+}

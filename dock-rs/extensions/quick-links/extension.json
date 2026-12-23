@@ -1,0 +1,26 @@
+{
+  "name": "quick-links",
+  "title": "Collegamenti rapidi",
+  "description": "Elenco navigabile con cartelle, siti, copia testo e un comando successivo",
+  "version": "1.0.0",
+  "icon": "QL",
+  "script": "quick-links.ps1",
+  "commands": [
+    {
+      "name": "home",
+      "title": "Collegamenti rapidi",
+      "description": "Cartelle, siti e azioni in un elenco navigabile",
+      "keywords": ["collegamenti", "link", "scorciatoie", "rapidi"],
+      "icon": "QL",
+      "confirm": false
+    },
+    {
+      "name": "dettagli",
+      "title": "Dettagli di oggi",
+      "description": "Data, ora e nome utente (testo semplice)",
+      "keywords": ["dettagli", "oggi", "data", "ora"],
+      "icon": "QL",
+      "confirm": false
+    }
+  ]
+}
