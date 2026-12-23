@@ -803,6 +803,8 @@ pub enum ExtensionItemAction {
     OpenFile { path: String },
     /// Copia un testo negli appunti.
     Copy { text: String },
+    /// Termina un processo (usato dagli elenchi interni del launcher).
+    KillProcess { pid: u32, name: String },
     None,
 }
 

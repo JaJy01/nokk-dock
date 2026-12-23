@@ -263,7 +263,7 @@ restano come prima.
 | Frecce su/giù | cambiano il comando (o l'azione) scelto |
 | Invio | esegue il comando scelto; per spegnimento, riavvio e conferme chiede una seconda Invio |
 | Tab o Ctrl+Invio | apre il pannello azioni del comando scelto (Copia, Apri cartella, Esegui come amministratore, azioni secondarie); Tab o Esc torna ai risultati |
-| Esc | chiude prima le azioni, poi il launcher |
+| Esc | chiude prima le azioni, poi il launcher; dentro un elenco (estensioni, processi, file, aiuto) torna alla lista precedente |
 
 La ricerca è **fuzzy** su titolo, sottotitolo e parole chiave: evidenzia le
 lettere trovate, ordina per qualità del match più uso recente (gli id usati
@@ -293,6 +293,68 @@ Comandi del primo giro:
   apri Blocco note, elenca finestre, scrivi testo, ferma l'azione.
 - **Estensioni**: i comandi delle estensioni installate compaiono nella sezione
   «Estensioni» (vedi sotto).
+
+## Comandi in più
+
+Oltre ai comandi del primo giro, il launcher riconosce dal testo scritto (o da
+una voce del registro) i comandi seguenti. La guida completa con tutte le
+scorciatoie e le parole chiave è nel launcher: scrivi **`?`** oppure scegli
+**Aiuto** (Invio apre l'elenco navigabile; Esc torna indietro).
+
+- **Timer e sveglie**: «timer 5 min», «timer 90s», «timer 2 ore», «timer 1 h 30 min»,
+  «t 5m»; «sveglia 7:30», «a 07:30», «alarm 7:30» (suona oggi se l'ora è ancora
+  avanti, altrimenti domani). I promemoria stanno in `reminders.json` accanto a
+  `dock.json`; la dock controlla ogni mezzo secondo e alla scadenza manda un
+  avviso di sistema (fumetto nella tray su Windows, `notify-send` su Linux).
+  I timer attivi compaiono come risultati (sezione «Timer», anche a ricerca
+  vuota): Invio li annulla. Annulla anche la sveglia già scaduta? No: se non
+  c'è più vuol dire che è già suonata.
+- **Conversioni di unità**: «10 km in miglia», «72 f in c», «1 gb in mb»,
+  «100 km/h in mph», «1 h in min», «-40 f in c», «1,5 km in m», con le forme
+  brevi «u 10km mi», «converti 5 kg in lb». Lunghezze, pesi, temperature,
+  velocità, dati (1 KB = 1024 byte, come Windows) e tempo; Invio copia il
+  risultato. Le unità sconosciute o di categorie diverse non danno risultato.
+- **Hash**: «md5 testo», «sha1 testo», «sha256 testo», «hash testo» (mostra
+  tutti e tre), «hash file <percorso>», «md5 file <percorso>»… MD5, SHA-1 e
+  SHA-256 sono implementati in `src/tools.rs` (nessun servizio esterno); il
+  file si legge in un thread e l'hash finisce negli appunti.
+- **UUID**: «uuid» (o «uuid v4», «genera uuid») genera un UUID versione 4 e
+  Invio lo copia.
+- **Password**: «password» (16 caratteri, maiuscole e numeri), «password 20
+  simboli», «password 24», «password 32 solo minuscole», «password 12 senza
+  simboli», «genera password 32 maiuscole numeri simboli». Lunghezza 4–128;
+  c'è sempre almeno un carattere per ogni gruppo scelto.
+- **JSON**: «json {"a":1}», «formatta json …» (indentato), «minifica json …»,
+  «json min …»; un JSON rotto compare come «JSON non valido» con l'errore e si
+  può copiare.
+- **Ora e data**: «ora», «che ore sono», «data», «oggi»; «che giorno era il
+  12/03/2020» (anche «2020-03-12» o una data da sola) dice il giorno della
+  settimana in italiano; «da 12/03/2020 a 23/12/2026» (o «12/03/2020 -
+  23/12/2026») conta giorni, settimane e giorni; «timestamp 1700000000» o un
+  numero di 10 cifre dà data locale e UTC, «timestamp 23/12/2026 14:30» dà il
+  timestamp Unix.
+- **Processi**: «processi» (o «task manager», «gestione attività») apre
+  l'elenco dei processi per CPU e memoria; «processo chrome» o «processi chrome»
+  filtra per nome; «termina notepad» (o «termina processo notepad») apre
+  l'elenco dei processi trovati e Invio, dopo una seconda conferma, li termina.
+  L'elenco si legge in un thread con `sysinfo`.
+- **File**: «file recenti» apre i file modificati di recente, «file relazione»
+  o «cerca file relazione» cerca per nome (senza distinzione di maiuscole)
+  nelle cartelle scelte; Invio apre il file, Tab → «Apri cartella» apre la
+  cartella che lo contiene. Le cartelle si scelgono in Impostazioni → Launcher
+  («Cartelle per i file») e finiscono in `files.folders` di `dock.json`; se
+  vuoto si usano Documenti, Download e Scrivania della cartella utente.
+- **Appunti**: «copia negli appunti <testo>» (anche «scrivi negli appunti …»)
+  scrive il testo negli appunti; il comando «Appunti» di sempre legge quello
+  che c'è.
+- **Aiuto**: «?», «aiuto», «help» apre l'elenco di tutti i comandi, le
+  scorciatoie e le parole chiave.
+
+I lavori lunghi (esecuzione delle estensioni, hash di file, elenchi di
+processi, ricerca file) girano in un thread separato: l'interfaccia resta
+reattiva e mostra «Elaboro…» o «Eseguo il comando dell'estensione…». La ricerca
+fuzzy è la stessa per app, comandi ed estensioni: con 500 app di prova il test
+unitario controlla che resti ben sotto il secondo.
 
 ## Estensioni
 
@@ -339,7 +401,7 @@ subito e finisce in `dock.json`.
 | Voce | `voice.sensitivity` (levetta 1–10, 5 = normale) e `voice.mic` (microfono scelto, vuoto = predefinito del sistema); si salvano e si applicano subito a wake word e parlato. «Prova wake word» ascolta «hey nokk» (accetta anche il suono «nock»), mostra il livello del suono e l'esito; «Controlla livello» mostra se il microfono scelto riceve suono. Se il microfono salvato non c'è più si torna al predefinito senza errori |
 | Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
 | Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vive nella dock e funziona senza server NOKK: screenshot e OCR, mouse, tastiera, app, finestre e WhatsApp. Insieme ci sono il pulsante «Ferma» (arresto immediato) e l'elenco delle ultime azioni (`desktop-log.json`); vale subito, anche a finestra «Chiedi a NOKK» già aperta |
-| Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`; sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
+| Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`, `files.folders` (cartelle per «file recenti» e «file <nome>», separate da «;» nel campo, vuoto = Documenti, Download, Scrivania); sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
 | Estensioni | `extensions.disabled` (id delle estensioni disabilitate) e `extensions.timeout` (secondi massimi, 3–120); «Apri cartella», «Ricarica», «Apri README», elenco con abilita/disabilita, «Rimuovi» (chiede conferma) e stato di errore visibile |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
@@ -435,6 +497,9 @@ configurazione del dock.
     "disabled": [],
     "timeout": 15
   },
+  "files": {
+    "folders": []
+  },
   "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk"]
 }
 ```
@@ -475,6 +540,7 @@ play) prende il colore — fra testo e sfondo — che contrasta di più.
 | `launcher.recent` | vuoto | id dei comandi usati di recente (massimo 12), scritti dal launcher per far salire i più usati |
 | `extensions.disabled` | vuoto | id (nomi delle cartelle) delle estensioni disabilitate |
 | `extensions.timeout` | `15` | secondi massimi di attesa per uno script di estensione (1–120); un manifest o un comando può indicare il suo `timeout` |
+| `files.folders` | vuoto | elenco di cartelle in cui cercare i file («file recenti», «file <nome>»); vuoto = Documenti, Download e Scrivania della cartella utente. Accetta `~/…` |
 | `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`; `settings` non è elencabile) |
 
 Se il file manca o è corrotto si usano i default e la finestra mostra «Chiave API
@@ -514,6 +580,43 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
   perché è la lettura più lenta;
 - meteo: Open-Meteo, con cache nei `refresh_minutes` configurati.
 
+## Se qualcosa non va
+
+- **Il timer non avvisa**: l'avviso lo manda la dock, non il launcher (che si
+  chiude dopo Invio). Tieni la dock aperta (sta nella tray). Su Windows compare
+  un fumetto della tray: se le notifiche sono disattivate o «Non disturbare» è
+  acceso, non si vede. I timer attivi sono in `reminders.json` accanto a
+  `dock.json`: puoi cancellarli da lì, a dock chiusa.
+- **La sveglia suona nel giorno sbagliato**: parte dall'ora locale del PC e
+  sceglie oggi se l'ora è ancora avanti, altrimenti domani. Controlla l'ora e il
+  fuso del sistema.
+- **«file recenti» o «file <nome>» non trovano niente**: apri Impostazioni →
+  Launcher e controlla «Cartelle per i file» (in `dock.json` è `files.folders`).
+  Senza voci si usano Documenti, Download e Scrivania; la ricerca guarda fino a
+  4 livelli di sottocartelle e salta le cartelle nascoste, `node_modules` e
+  `AppData`. La prima ricerca può metterci qualche secondo: gira in un thread e
+  il launcher non si blocca.
+- **«termina <nome>» non riesce**: se il processo è di sistema o di un altro
+  utente servono i permessi di amministratore; Windows può chiedere conferma.
+  Un processo già chiuso dà «non trovato».
+- **Un hash di file non torna**: controlla che il percorso sia completo e che il
+  file si possa leggere; il risultato si copia dagli appunti o dal messaggio in
+  basso. MD5, SHA-1 e SHA-256 sono calcolati in locale, senza rete.
+- **Le conversioni non riconoscono l'unità**: si usano sigle o nomi italiani
+  (`km`, `miglia`, `lb`/`libbre`, `c`/`f`/`k`, `km/h`, `mph`, `gb`, `min`,
+  `ore`…); «1 KB = 1024 byte». «10 km in kg» non dà risultato perché sono
+  categorie diverse.
+- **L'URL dei file non si apre**: i percorsi con spazi si possono scrivere tra
+  virgolette («hash file \"C:\\Documenti\\la mia relazione.pdf\"»).
+- **Una notifica o un'apertura non parte**: `powershell` deve essere nel PATH
+  (su Windows c'è sempre); su Linux serve `notify-send` per gli avvisi.
+- **Il launcher non si apre**: la scorciatoia globale si cambia in Impostazioni
+  → Launcher (deve avere Ctrl, Alt o Shift più un tasto) e non deve essere già
+  usata da un altro programma.
+- **Altri problemi di launcher o estensioni**: `extensions-cache.json` e
+  `launcher-apps.json` accanto a `dock.json` si possono cancellare a dock
+  chiusa (si rigenerano); per le estensioni vedi `extensions/README.md`.
+
 ## Cosa manca
 
 - il pacchetto `.exe`: richiede `cargo build --release` su Windows.
@@ -529,6 +632,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/dock.rs` | barra: pillola compatta, pannello a schede, icone, tema |
 | `src/launcher.rs` | launcher in stile Raycast: fuzzy, registro comandi, calcolatrice, app Start Menu, comandi di sistema, azioni con Tab |
 | `src/extensions.rs` | estensioni: manifest `extension.json`, scoperta e cache, esecuzione con ambiente dedicato e timeout, protocollo di output |
+| `src/tools.rs` | comandi in più: timer e sveglie, conversioni di unità, hash MD5/SHA-1/SHA-256, UUID, password, JSON, date e timestamp, processi, file, appunti, aiuto |
 | `extensions/` | README delle estensioni e tre esempi pronti (`recent-downloads`, `web-info`, `quick-links`) |
 | `src/data.rs` | snapshot periodico: musica, meteo, appunti, batteria, formati italiani |
 | `src/ask.rs` | finestra egui: barra della domanda, allegati, cattura, conversazione, footer |
@@ -545,7 +649,12 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centoventitré test coprono la parte senza interfaccia: indirizzi di `/power` e
+Centoquarantatré test coprono la parte senza interfaccia: comandi in più
+(timer e sveglie, conversioni con casi limite, hash con vettori noti, UUID v4,
+password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
+processi filtrati e ordinati, ricerca file, appunti, elenco di aiuto, risultati
+dinamici del launcher, conferma prima di terminare un processo, ricerca fuzzy
+con 500 app), indirizzi di `/power` e
 permesso del pannello impostazioni, launcher (fuzzy con ordine, punteggio ed
 evidenziazione; parsing di «chiedi», ricerca web, playlist e «apri app»;
 calcolatrice che accetta espressioni valide e rifiuta input strani; comandi di

@@ -18,6 +18,7 @@ use crate::dock::Palette;
 use crate::extensions::{
     self, Extension, ExtensionItem, ExtensionItemAction, ExtensionOutput, ExtensionsConfig,
 };
+use crate::tools::{self, Reminder, ReminderSpec};
 
 pub const SECTION: &str = "launcher";
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
@@ -1224,6 +1225,14 @@ pub enum CmdAction {
         title: String,
         query: String,
     },
+    SetReminder { spec: ReminderSpec },
+    CancelReminder { id: String },
+    HashFile { path: String, algorithm: tools::HashAlg },
+    ListProcesses { filter: Option<String>, kill: bool },
+    KillProcess { pid: u32, name: String },
+    RecentFiles,
+    SearchFiles { name: String },
+    Help,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1554,6 +1563,53 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
         }
     }
 
+    // Comandi in più: aiuto, processi, file recenti.
+    push(Command {
+        id: "help".to_owned(),
+        title: "Aiuto".to_owned(),
+        subtitle: "Tutti i comandi e le scorciatoie, con parole chiave".to_owned(),
+        icon: "?".to_owned(),
+        category: "Aiuto".to_owned(),
+        keywords: words(&["aiuto", "help", "comandi", "scorciatoie", "guida", "?"]),
+        action: CmdAction::Help,
+        secondary: Vec::new(),
+        copy: Some("?".to_owned()),
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "processi".to_owned(),
+        title: "Processi".to_owned(),
+        subtitle: "Elenco processi con CPU e memoria; termina con conferma".to_owned(),
+        icon: "PR".to_owned(),
+        category: "Processi".to_owned(),
+        keywords: words(&["processi", "task manager", "cpu", "memoria", "termina"]),
+        action: CmdAction::ListProcesses {
+            filter: None,
+            kill: false,
+        },
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "file-recenti".to_owned(),
+        title: "File recenti".to_owned(),
+        subtitle: "I file modificati di recente nelle cartelle scelte".to_owned(),
+        icon: "F".to_owned(),
+        category: "File".to_owned(),
+        keywords: words(&["file", "recenti", "ultimi", "documenti"]),
+        action: CmdAction::RecentFiles,
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+
     out
 }
 
@@ -1612,6 +1668,19 @@ pub fn build_results_with_extensions(
     clipboard: Option<&str>,
     extensions: &[Extension],
 ) -> Vec<ResultItem> {
+    build_results_full(query, root, apps, clipboard, extensions, &[])
+}
+
+/// Come `build_results_with_extensions`, con i timer e le sveglie attivi
+/// mostrati come risultati (Invio li annulla).
+pub fn build_results_full(
+    query: &str,
+    root: &Value,
+    apps: &[AppEntry],
+    clipboard: Option<&str>,
+    extensions: &[Extension],
+    reminders: &[Reminder],
+) -> Vec<ResultItem> {
     let raw = query.trim();
     let recent = recent_ids(root);
     let recent_index = |id: &str| recent.iter().position(|entry| entry == id);
@@ -1619,6 +1688,43 @@ pub fn build_results_with_extensions(
     let effective = app_prefix(raw).unwrap_or_else(|| raw.to_owned());
     let mut items: Vec<ResultItem> = Vec::new();
     let mut order = 0usize;
+
+    let now_ts = chrono::Local::now().timestamp();
+    for reminder in reminders {
+        let id = format!("reminder:{}", reminder.id);
+        let is_alarm = reminder.kind == tools::ReminderKind::Alarm;
+        let command = Command {
+            id: id.clone(),
+            title: reminder.title(),
+            subtitle: format!(
+                "Scade alle {} ({}) · Invio annulla",
+                reminder.due_time(),
+                reminder.remaining(now_ts)
+            ),
+            icon: if is_alarm { "SV" } else { "TM" }.to_owned(),
+            category: "Timer".to_owned(),
+            keywords: words(&[
+                "timer",
+                "sveglia",
+                "sveglie",
+                "promemoria",
+                "annulla",
+                "allarme",
+            ]),
+            action: CmdAction::CancelReminder {
+                id: reminder.id.clone(),
+            },
+            secondary: Vec::new(),
+            copy: Some(format!("{} · {}", reminder.label, reminder.due_time())),
+            folder: None,
+            admin: None,
+            needs_confirm: false,
+        };
+        if let Some(item) = command.into_result(order, recent_index(&id), &effective) {
+            items.push(item);
+        }
+        order += 1;
+    }
 
     for command in builtin_commands(root, clipboard) {
         let id = command.id.clone();
@@ -1732,8 +1838,16 @@ pub fn build_results_with_extensions(
     let mut explicit_ask = false;
     let mut is_expression = false;
     let mut is_playlist = false;
+    let mut is_tool = false;
 
     if !raw.is_empty() {
+        let (tool_items, tool_matched) =
+            tools::dynamic_items(raw, root, chrono::Local::now(), &mut order);
+        if tool_matched {
+            is_tool = true;
+        }
+        items.extend(tool_items);
+
         if let Some(value) = calculate(raw) {
             is_expression = true;
             let result = format_number(value);
@@ -1855,6 +1969,7 @@ pub fn build_results_with_extensions(
 
         // Testo libero: suggerisce di chiederlo a NOKK o di cercarlo sul web.
         if !is_expression
+            && !is_tool
             && !explicit_web
             && !explicit_ask
             && !is_playlist
@@ -2058,12 +2173,27 @@ pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -
                     CmdAction::CopyText { text: text.clone() },
                     Some(text.clone()),
                 ),
+                ExtensionItemAction::KillProcess { pid, name } => (
+                    CmdAction::KillProcess {
+                        pid: *pid,
+                        name: name.clone(),
+                    },
+                    Some(format!("{name} (PID {pid})")),
+                ),
                 ExtensionItemAction::None => (
                     CmdAction::CopyText {
                         text: item.title.clone(),
                     },
                     Some(item.title.clone()),
                 ),
+            };
+            // Per i file la cartella che li contiene è la destinazione di
+            // «Apri cartella» nel pannello Tab.
+            let folder = match &item.action {
+                ExtensionItemAction::OpenFile { path } => Path::new(path)
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().to_string()),
+                _ => None,
             };
             ResultItem {
                 id: format!("extitem:{extension_id}:{index}"),
@@ -2075,7 +2205,7 @@ pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -
                 action,
                 secondary: Vec::new(),
                 copy,
-                folder: None,
+                folder,
                 admin: None,
                 needs_confirm: false,
                 title_hits: Vec::new(),
@@ -2494,6 +2624,143 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 items,
             }
         }
+        CmdAction::SetReminder { spec } => {
+            use chrono::Timelike as _;
+            let now = chrono::Local::now();
+            let minute_of_day = now.hour() * 60 + now.minute();
+            let reminder = tools::add_reminder(config_path, spec, minute_of_day);
+            ExecOutcome::Stay(format!(
+                "Avviato: {} · avviso alle {} ({}).",
+                reminder.label,
+                reminder.due_time(),
+                reminder.remaining(now.timestamp())
+            ))
+        }
+        CmdAction::CancelReminder { id } => {
+            if tools::cancel_reminder(config_path, id) {
+                ExecOutcome::Stay("Timer annullato.".to_owned())
+            } else {
+                ExecOutcome::Stay("Timer non trovato: forse è già scaduto.".to_owned())
+            }
+        }
+        CmdAction::HashFile { path, algorithm } => {
+            match tools::hash_file(Path::new(path), *algorithm) {
+                Ok(hash) => {
+                    let copied = copy_to_clipboard(&hash);
+                    ExecOutcome::Stay(format!(
+                        "{} di «{}»: {}{}",
+                        algorithm.label(),
+                        preview(path),
+                        hash,
+                        if copied { " (copiato negli appunti)" } else { "" }
+                    ))
+                }
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::ListProcesses { filter, kill } => {
+            let title = if *kill {
+                match filter {
+                    Some(name) => format!("Termina processo «{name}»"),
+                    None => "Termina processo".to_owned(),
+                }
+            } else {
+                match filter {
+                    Some(name) => format!("Processi: «{name}»"),
+                    None => "Processi".to_owned(),
+                }
+            };
+            let items = match tools::list_processes(filter.as_deref(), tools::PROCESS_LIMIT) {
+                Ok(list) if list.is_empty() => vec![ExtensionItem {
+                    title: "Nessun processo trovato".to_owned(),
+                    subtitle: match filter {
+                        Some(name) => format!("Nessun processo contiene «{name}»."),
+                        None => "Prova ad aggiornare.".to_owned(),
+                    },
+                    icon: "PR".to_owned(),
+                    action: ExtensionItemAction::None,
+                }],
+                Ok(list) => tools::process_list_items(&list, *kill),
+                Err(message) => vec![ExtensionItem {
+                    title: "Processi non disponibili".to_owned(),
+                    subtitle: message,
+                    icon: "!".to_owned(),
+                    action: ExtensionItemAction::None,
+                }],
+            };
+            ExecOutcome::List {
+                title,
+                extension_id: "nokk".to_owned(),
+                command: "processi".to_owned(),
+                items,
+            }
+        }
+        CmdAction::KillProcess { pid, name } => {
+            if !confirmed {
+                return ExecOutcome::Confirm(format!(
+                    "Terminare il processo «{name}» (PID {pid})? Premi di nuovo Invio per confermare, Esc per annullare."
+                ));
+            }
+            match tools::kill_process(*pid) {
+                Ok(()) => ExecOutcome::Stay(format!("Processo «{name}» (PID {pid}) terminato.")),
+                Err(message) => ExecOutcome::Stay(message),
+            }
+        }
+        CmdAction::RecentFiles => {
+            let root: Value = std::fs::read_to_string(config_path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| json!({}));
+            let folders = tools::FilesConfig::from_root(&root).folders;
+            let recent = tools::recent_files(&folders, 40);
+            let paths: Vec<PathBuf> = recent.into_iter().map(|(path, _)| path).collect();
+            let items = if paths.is_empty() {
+                vec![ExtensionItem {
+                    title: "Nessun file recente".to_owned(),
+                    subtitle: "Controlla le cartelle in Impostazioni → Launcher oppure aggiungi files.folders in dock.json.".to_owned(),
+                    icon: "F".to_owned(),
+                    action: ExtensionItemAction::None,
+                }]
+            } else {
+                tools::file_list_items(&paths, true)
+            };
+            ExecOutcome::List {
+                title: "File recenti".to_owned(),
+                extension_id: "nokk".to_owned(),
+                command: "file-recenti".to_owned(),
+                items,
+            }
+        }
+        CmdAction::SearchFiles { name } => {
+            let root: Value = std::fs::read_to_string(config_path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| json!({}));
+            let folders = tools::FilesConfig::from_root(&root).folders;
+            let paths = tools::search_files(&folders, name, 40);
+            let items = if paths.is_empty() {
+                vec![ExtensionItem {
+                    title: "Nessun file trovato".to_owned(),
+                    subtitle: format!("Nessun file contiene «{name}» nelle cartelle scelte."),
+                    icon: "F".to_owned(),
+                    action: ExtensionItemAction::None,
+                }]
+            } else {
+                tools::file_list_items(&paths, false)
+            };
+            ExecOutcome::List {
+                title: format!("File: «{name}»"),
+                extension_id: "nokk".to_owned(),
+                command: "file-cerca".to_owned(),
+                items,
+            }
+        }
+        CmdAction::Help => ExecOutcome::List {
+            title: "Aiuto".to_owned(),
+            extension_id: "nokk".to_owned(),
+            command: "aiuto".to_owned(),
+            items: tools::help_items(),
+        },
     }
 }
 
@@ -2554,6 +2821,9 @@ struct LauncherApp {
     extensions_at: Instant,
     ext_view: Option<ExtensionView>,
     ext_stack: Vec<ExtensionStackEntry>,
+    reminders: Vec<Reminder>,
+    reminders_fp: Option<std::time::SystemTime>,
+    reminders_at: Instant,
     clipboard: Option<String>,
     clipboard_at: Instant,
     panel: bool,
@@ -2619,6 +2889,9 @@ impl LauncherApp {
             extensions_at: Instant::now() - Duration::from_secs(1),
             ext_view: None,
             ext_stack: Vec::new(),
+            reminders: Vec::new(),
+            reminders_fp: None,
+            reminders_at: Instant::now() - Duration::from_secs(1),
             clipboard,
             clipboard_at: Instant::now(),
             panel: false,
@@ -2641,12 +2914,15 @@ impl LauncherApp {
     }
 
     fn rebuild(&mut self, keep_id: Option<&str>) {
-        self.results = build_results_with_extensions(
+        self.reminders = tools::load_reminders(&self.config_path);
+        self.reminders_fp = modified_time(&tools::reminders_path(&self.config_path));
+        self.results = build_results_full(
             &self.query,
             &self.root,
             &self.apps,
             self.clipboard.as_deref(),
             &self.extensions,
+            &self.reminders,
         );
         self.last_query = self.query.clone();
         self.dirty = false;
@@ -2801,6 +3077,27 @@ impl LauncherApp {
             ctx.request_repaint();
             return;
         }
+        // Lavori lunghi (file, processi, hash di file) fuori dal thread dell'interfaccia.
+        if matches!(
+            action,
+            CmdAction::HashFile { .. }
+                | CmdAction::ListProcesses { .. }
+                | CmdAction::RecentFiles
+                | CmdAction::SearchFiles { .. }
+        ) {
+            let action = action.clone();
+            let config_path = self.config_path.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let outcome = execute_action(&action, confirmed, &config_path);
+                let _ = tx.send(outcome);
+            });
+            self.pending_rx = Some((rx, item_id.map(str::to_owned)));
+            self.notice = Some("Elaboro…".to_owned());
+            self.notice_warn = false;
+            ctx.request_repaint();
+            return;
+        }
         let outcome = execute_action(&action, confirmed, &self.config_path);
         let id = item_id.map(str::to_owned);
         self.apply_outcome(outcome, ctx, id.as_deref());
@@ -2904,6 +3201,13 @@ impl LauncherApp {
             self.extensions_fp = fp;
             self.extensions_rx = None;
             if self.ext_view.is_none() {
+                self.dirty = true;
+            }
+        }
+        if self.reminders_at.elapsed() >= Duration::from_millis(500) {
+            self.reminders_at = Instant::now();
+            let fp = modified_time(&tools::reminders_path(&self.config_path));
+            if fp != self.reminders_fp && self.ext_view.is_none() {
                 self.dirty = true;
             }
         }
@@ -4030,5 +4334,90 @@ mod tests {
         assert!(WebEngine::YouTube.url("gatti").contains("search_query=gatti"));
         assert!(WebEngine::Wikipedia.url("Roma").contains("search=Roma"));
         assert!(WebEngine::GitHub.url("rust").contains("q=rust"));
+    }
+
+    #[test]
+    fn new_tool_commands_appear_in_results() {
+        let root = json!({});
+        let results = |query: &str| build_results(query, &root, &[], None);
+        let timer = results("timer 5 min");
+        assert_eq!(timer[0].title, "Timer 5 min");
+        assert!(matches!(timer[0].action, CmdAction::SetReminder { .. }));
+        let units = results("10 km in miglia");
+        assert!(units.iter().any(|item| item.title == "10 km = 6.2137 miglia"));
+        let help = results("?");
+        assert!(help.iter().any(|item| item.id == "help"));
+        assert!(help.iter().any(|item| item.category == "Aiuto"));
+        let processes = results("processi");
+        assert!(processes
+            .iter()
+            .any(|item| matches!(item.action, CmdAction::ListProcesses { .. })));
+        let files = results("file recenti");
+        assert!(files
+            .iter()
+            .any(|item| matches!(item.action, CmdAction::RecentFiles)));
+        // Un testo qualunque non attiva i comandi in più: resta il suggerimento.
+        let plain = results("ciao");
+        assert!(plain.iter().any(|item| item.id.starts_with("ask-suggest:")));
+        assert!(!plain.iter().any(|item| item.id.starts_with("convert:")));
+    }
+
+    #[test]
+    fn active_reminders_are_results_and_cancel() {
+        let now = chrono::Local::now().timestamp();
+        let reminders = vec![Reminder {
+            id: "r1".to_owned(),
+            kind: tools::ReminderKind::Timer,
+            label: "Timer 5 min".to_owned(),
+            due: now + 300,
+        }];
+        let results = build_results_full("", &json!({}), &[], None, &[], &reminders);
+        let item = results
+            .iter()
+            .find(|item| item.id == "reminder:r1")
+            .expect("timer attivo nei risultati");
+        assert_eq!(item.title, "Timer 5 min");
+        assert!(item.subtitle.contains("Invio annulla"));
+        assert_eq!(item.category, "Timer");
+        assert!(matches!(&item.action, CmdAction::CancelReminder { id } if id == "r1"));
+        let searched = build_results_full("timer", &json!({}), &[], None, &[], &reminders);
+        assert!(searched.iter().any(|item| item.id == "reminder:r1"));
+        let only = build_results_full("timer 5 min", &json!({}), &[], None, &[], &reminders);
+        assert!(only.iter().any(|item| item.id == "reminder:r1"));
+    }
+
+    #[test]
+    fn killing_a_process_asks_for_confirmation_first() {
+        let path = std::env::temp_dir().join("nokk-launcher-kill-test.json");
+        let action = CmdAction::KillProcess {
+            pid: 999_999,
+            name: "fantasma".to_owned(),
+        };
+        let first = execute_action(&action, false, &path);
+        assert!(matches!(first, ExecOutcome::Confirm(message) if message.contains("fantasma") && message.contains("999999")));
+        let second = execute_action(&action, true, &path);
+        assert!(matches!(second, ExecOutcome::Stay(message) if message.contains("999999")));
+    }
+
+    #[test]
+    fn fuzzy_search_stays_fast_with_hundreds_of_apps() {
+        let mut apps: Vec<AppEntry> = (0..500)
+            .map(|index| AppEntry {
+                name: format!("Programma {index}"),
+                path: format!("C:\\Programmi\\Programma{index}.lnk"),
+                folder: "C:\\Programmi".to_owned(),
+            })
+            .collect();
+        apps.push(AppEntry {
+            name: "Terminale".to_owned(),
+            path: "C:\\Windows\\terminal.lnk".to_owned(),
+            folder: "C:\\Windows".to_owned(),
+        });
+        let started = Instant::now();
+        let results = build_results("term", &json!({}), &apps, None);
+        let elapsed = started.elapsed();
+        assert!(results.len() <= MAX_RESULTS);
+        assert!(results.iter().any(|item| item.title == "Terminale"));
+        assert!(elapsed < Duration::from_secs(2), "ricerca troppo lenta: {elapsed:?}");
     }
 }

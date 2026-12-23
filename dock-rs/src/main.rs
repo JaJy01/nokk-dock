@@ -19,6 +19,7 @@ mod data;
 mod desktop;
 mod dock;
 mod extensions;
+mod tools;
 mod launcher;
 mod native;
 mod power;

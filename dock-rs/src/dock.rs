@@ -545,6 +545,10 @@ pub struct Dock {
     extensions: Vec<crate::extensions::Extension>,
     extensions_loaded: bool,
     ext_remove_pending: Option<String>,
+    /// Cartelle per la ricerca file, come testo nel campo delle impostazioni.
+    files_text: String,
+    /// Ultimo controllo dei timer e delle sveglie scaduti.
+    reminders_at: Instant,
 }
 
 impl Dock {
@@ -560,6 +564,7 @@ impl Dock {
         let weather = WeatherSettings::from_value(&root);
         let city = weather.city.clone();
         let tabs = tabs_from(&root);
+        let files_text = crate::tools::FilesConfig::raw_text(&root);
         let (inbox, weather_tx) = data::spawn(weather);
         let api_ready = !crate::api::ApiConfig::from_value(&root).api_key.is_empty();
         let layout = Layout::from_config(&root);
@@ -617,6 +622,8 @@ impl Dock {
             extensions: Vec::new(),
             extensions_loaded: false,
             ext_remove_pending: None,
+            files_text,
+            reminders_at: Instant::now() - Duration::from_secs(1),
         }
     }
 
@@ -1648,6 +1655,7 @@ impl Dock {
         self.tabs = tabs_from(&self.root);
         self.tab = self.tabs[0];
         self.city = WeatherSettings::from_value(&self.root).city.clone();
+        self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
         let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
         self.set_target(false);
         self.settings_open = 0.0;
@@ -1697,6 +1705,16 @@ impl Dock {
         weather["longitude"] = Value::Null;
         self.save();
         let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
+    }
+
+    /// Cartelle per la ricerca file: si riscrivono in `files.folders` di dock.json.
+    fn apply_files(&mut self) {
+        let folders = self.files_text.trim().to_owned();
+        crate::tools::FilesConfig::set_text(&mut self.root, &folders);
+        self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
+        self.save();
+        let count = crate::tools::FilesConfig::from_root(&self.root).folders.len();
+        self.notice = Some(format!("Cartelle per i file: {count}"));
     }
 
     /// Vero se una prova dal vivo sta usando il microfono.
@@ -2278,6 +2296,31 @@ impl Dock {
                     .size(9.0)
                     .color(palette.muted),
                 );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Cartelle per i file (separate da ;)")
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+                ui.horizontal(|ui| {
+                    let field = ui.add_sized(
+                        [280.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.files_text)
+                            .hint_text("vuoto = Documenti, Download, Scrivania"),
+                    );
+                    let enter = field.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if chip(ui, "Applica", false, &palette) || enter {
+                        self.apply_files();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Il launcher cerca qui i file recenti e per nome («file recenti», «file <nome>»). Le stesse cartelle stanno in dock.json → files.folders.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
                 // Estensioni del launcher: cartella, elenco, abilita/disabilita,
                 // ricarica, rimozione e README.
                 ui.add_space(2.0);
@@ -2683,6 +2726,11 @@ impl eframe::App for Dock {
             }
         }
         self.drain();
+        // Timer e sveglie: ogni mezzo secondo si guarda se qualcuno è scaduto.
+        if self.reminders_at.elapsed() >= Duration::from_millis(500) {
+            self.reminders_at = Instant::now();
+            crate::tools::check_reminders(&self.config_path);
+        }
         self.debug_sizes(&ctx);
         self.sync_art(&ctx);
         // Al primo fotogramma si dà alla finestra la misura e il posto giusti.
