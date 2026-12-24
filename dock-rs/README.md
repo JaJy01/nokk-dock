@@ -470,6 +470,12 @@ configurazione del dock.
     "timeout": 240,
     "desktop": "off"
   },
+  "fallback": {
+    "enabled": true,
+    "api_key": "sk-or-…",
+    "provider_url": "https://openrouter.ai/api/v1/chat/completions",
+    "model": "openai/gpt-4o-mini"
+  },
   "weather": {
     "city": "Roma",
     "latitude": null,
@@ -515,6 +521,10 @@ configurazione del dock.
 | `nokk.mode` | vuoto | modalità passata nel payload (`codice`, `studio`, `analista`) |
 | `nokk.timeout` | `240` | secondi massimi di attesa per l'intera richiesta (30–900) |
 | `nokk.desktop` | `off` | controllo del desktop nella dock, senza server NOKK: `off` (spento, nessuna azione), `ask` (chiede conferma prima di ogni azione nel pannello «Chiedi a NOKK») o `on` (acceso). Si cambia da Impostazioni → Controllo del desktop e vale subito. Le ultime 20 azioni finiscono in `desktop-log.json` accanto a `dock.json`; «Ferma» scrive `desktop-stop` e interrompe l'azione in corso |
+| `fallback.enabled` | `true` | usa NOKK di riserva quando il server NOKK non si raggiunge o non risponde in 8 secondi |
+| `fallback.api_key` | vuoto | chiave OpenRouter per NOKK di riserva (header `Authorization: Bearer`); senza chiave resta il percorso normale. Si salva da Impostazioni → NOKK di riserva, mascherata, e non compare mai nei log né negli errori |
+| `fallback.provider_url` | `https://openrouter.ai/api/v1/chat/completions` | indirizzo del provider di riserva (deve finire con `/chat/completions`) |
+| `fallback.model` | `openai/gpt-4o-mini` | modello del provider di riserva |
 | `weather.city` | `Roma` | città geocodificata da Open-Meteo |
 | `weather.latitude` / `longitude` | vuoti | se presenti saltano la geocodifica |
 | `weather.units` | `metric` | `metric` o `imperial` (°C/°F, km/h/mph) |
@@ -562,6 +572,25 @@ mancante» nel footer. La chiave non finisce mai nei log.
    diventano messaggi leggibili.
 4. Ogni errore HTTP è tradotto come nel dock Python: 401 «Chiave API non
    valida…», 429 «Troppe richieste…», 5xx errore interno.
+
+## NOKK di riserva
+
+Se il server NOKK è spento, non si raggiunge o non risponde entro 8 secondi
+all'avvio della richiesta, e la sezione `fallback` ha una chiave, la finestra
+«Chiedi a NOKK» risponde con OpenRouter e mostra l'etichetta «NOKK di
+riserva». Se il server risponde con un errore HTTP (per esempio 401 o 502/503)
+non si passa alla riserva. La riserva manda solo testo (`POST
+{provider_url}` con `Authorization: Bearer`, `max_tokens: 800`): niente
+screenshot, niente comandi desktop e niente approvazioni; le domande a voce
+funzionano in riserva solo se il server vocale locale (`voice.stt_url`,
+`voice_server.py`) trascrive la domanda. La domanda viene accorciata a 4.000
+caratteri (con la cronologia più recente che entra nello spazio rimasto) e
+sono consentite 30 richieste all'ora, contate in memoria dal dock. Errori
+leggibili per chiave mancante, chiave non valida (401/403), credito esaurito
+(402), troppe richieste (429) e provider irraggiungibile; la chiave non
+compare mai nei messaggi. «Prova chiave» in Impostazioni → NOKK di riserva
+salva i campi e controlla la chiave su `/key` di OpenRouter, senza spendere
+token.
 
 ## Come arrivano i dati della barra
 
@@ -647,6 +676,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/native.rs` | ritocco alla finestra nativa (cornice e ombra), scorciatoia globale e priorità del processo |
 | `src/power.rs` | risparmio di RAM e CPU: permessi di uso lungo, rilevamento gioco, priorità |
 | `src/api.rs` | lettura di `dock.json`, client HTTP, polling dei job, traduzione errori |
+| `src/fallback.rs` | NOKK di riserva: client OpenRouter, limite di 30 richieste all'ora, prova chiave, errori senza la chiave |
 | `build.rs` | scrive il commit git nel binario, per la versione nelle impostazioni |
 
 ## Test
@@ -655,7 +685,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centocinquantaquattro test coprono la parte senza interfaccia: comandi in più
+Centosettantadue test coprono la parte senza interfaccia: comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
 processi filtrati e ordinati, ricerca file, appunti, elenco di aiuto, risultati
@@ -680,7 +710,12 @@ nella richiesta di chat, chiusura a 10
 secondi sospesa mentre si scrive, risposta diretta senza job, polling fino a
 `complete` con `X-API-Key` e cronologia, 401 tradotto, chiave mancante,
 allegato in base64,
-cronologia nell'ordine giusto, default quando il file non c'è, parse di
+cronologia nell'ordine giusto, attesa iniziale di 8 secondi e distinzione fra
+server irraggiungibile ed errore HTTP, NOKK di riserva (lettura di `fallback`,
+chiave mancante, `Authorization: Bearer`, modello e `max_tokens`, risposta,
+401/403/429 tradotti, chiave mai negli errori, limite di 30 richieste all'ora,
+taglio a 4.000 caratteri con cronologia, solo testo, prova chiave su `/key`),
+default quando il file non c'è, parse di
 `playerctl`, codici meteo con icona ed etichetta, formati di ora e data in
 italiano, metadati incompleti, posizione/durata che diventano progresso e
 «2:03 / 5:37», traccia senza durata, decodifica dei `file://` con `%20`,

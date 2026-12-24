@@ -145,6 +145,10 @@ struct AskApp {
     /// Permesso di uso diretto lungo: finche' la finestra e' aperta NOKK e il
     /// servizio voce tengono caricati i modelli; alla chiusura li liberano.
     _warm: crate::power::WarmLease,
+    /// Limite di 30 richieste all'ora per NOKK di riserva.
+    fallback_limiter: std::sync::Arc<crate::fallback::RateLimiter>,
+    /// La risposta in arrivo viene da NOKK di riserva.
+    fallback_pending: bool,
 }
 
 struct Attachment {
@@ -157,6 +161,23 @@ struct Exchange {
     question: String,
     answer: String,
     error: bool,
+    fallback: bool,
+}
+
+/// Si passa a NOKK di riserva solo se il server non si raggiunge o non
+/// risponde entro l'attesa iniziale, e la chiave di riserva c'è.
+fn should_fallback(server_unreachable: bool, config: &crate::fallback::FallbackConfig) -> bool {
+    server_unreachable && config.configured()
+}
+
+/// Legge la sezione `fallback` di `dock.json` adesso: le modifiche nelle
+/// impostazioni valgono senza riaprire la finestra.
+fn fallback_config(path: &std::path::Path) -> crate::fallback::FallbackConfig {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(|root| crate::fallback::FallbackConfig::from_value(&root))
+        .unwrap_or_else(crate::fallback::FallbackConfig::default)
 }
 
 /// Richiesta di conferma per un'azione sul desktop.
@@ -310,8 +331,11 @@ impl AskApp {
             None => (None, None),
         };
 
+        let fallback = crate::fallback::FallbackConfig::from_value(&root);
         let status = if api.configured() {
             "Pronto.".to_owned()
+        } else if fallback.configured() {
+            "Pronto (NOKK di riserva).".to_owned()
         } else if api.api_key.is_empty() {
             format!(
                 "Chiave API mancante: aggiungila in {} (nokk.api_key).",
@@ -358,6 +382,8 @@ impl AskApp {
             small_checked: Instant::now(),
             small_theme: root.get("theme").cloned().unwrap_or(serde_json::Value::Null),
             _warm: warm,
+            fallback_limiter: std::sync::Arc::new(crate::fallback::RateLimiter::default()),
+            fallback_pending: false,
         }
     }
 
@@ -402,6 +428,8 @@ impl AskApp {
         self.idle_deadline = None;
         self.typing_paused = false;
         let api = self.api.clone();
+        let fallback = fallback_config(&self.config_path);
+        let limiter = self.fallback_limiter.clone();
         let image = self.image.take();
         let history = self.history.clone();
         let (tx, rx) = mpsc::channel();
@@ -414,17 +442,33 @@ impl AskApp {
         self.follow_up = false;
         self.idle_deadline = None;
         self.voice = None;
+        self.fallback_pending = false;
         self.status = "NOKK sta pensando…".to_owned();
         let repaint = ctx.clone();
         let painter = ctx.clone();
+        let events = tx.clone();
         std::thread::spawn(move || {
-            let events = tx.clone();
-            let result = crate::api::ask(&api, &text, image.as_ref(), &history, &move |event| {
+            let emit = |event: AskEvent| {
                 let _ = events.send(event);
                 painter.request_repaint();
-            });
-            match result {
-                Ok(reply) => {
+            };
+            let outcome = match crate::api::ask_ex(&api, &text, image.as_ref(), &history, &emit)
+            {
+                Ok(reply) => Ok((reply, false)),
+                Err(error) if should_fallback(error.is_unreachable(), &fallback) => {
+                    emit(AskEvent::Status(
+                        "NOKK non risponde: uso NOKK di riserva…".to_owned(),
+                    ));
+                    crate::fallback::ask(&fallback, &text, &history, &limiter)
+                        .map(|reply| (reply, true))
+                }
+                Err(error) => Err(error.message()),
+            };
+            match outcome {
+                Ok((reply, from_fallback)) => {
+                    if from_fallback {
+                        let _ = tx.send(AskEvent::Fallback);
+                    }
                     let _ = tx.send(AskEvent::Reply(reply));
                 }
                 Err(message) => {
@@ -445,8 +489,12 @@ impl AskApp {
                     self.status = format!("NOKK sta scrivendo… {} caratteri", text.chars().count());
                     self.streaming = Some(text);
                 }
+                Ok(AskEvent::Fallback) => {
+                    self.fallback_pending = true;
+                }
                 Ok(AskEvent::Reply(text)) => {
                     let question = self.pending.take().unwrap_or_default();
+                    let fallback = std::mem::take(&mut self.fallback_pending);
                     self.history.push(("user".to_owned(), question.clone()));
                     self.history.push(("assistant".to_owned(), text.clone()));
                     self.history = self.history.split_off(self.history.len().saturating_sub(12));
@@ -454,6 +502,7 @@ impl AskApp {
                         question,
                         answer: text,
                         error: false,
+                        fallback,
                     });
                     self.streaming = None;
                     self.busy = false;
@@ -462,14 +511,20 @@ impl AskApp {
                     self.follow_up = self.conversation_mode;
                     self.approval = None;
                     self.desktop_running = false;
-                    self.status = "Risposta pronta.".to_owned();
+                    self.status = if fallback {
+                        "Risposta pronta (NOKK di riserva).".to_owned()
+                    } else {
+                        "Risposta pronta.".to_owned()
+                    };
                 }
                 Ok(AskEvent::Error(message)) => {
                     let question = self.pending.take().unwrap_or_default();
+                    self.fallback_pending = false;
                     self.conversation.push(Exchange {
                         question,
                         answer: message,
                         error: true,
+                        fallback: false,
                     });
                     self.streaming = None;
                     self.busy = false;
@@ -481,6 +536,7 @@ impl AskApp {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.fallback_pending = false;
                     self.busy = false;
                     self.desktop_running = false;
                     self.approval = None;
@@ -513,6 +569,7 @@ impl AskApp {
                     question,
                     answer: reason.clone(),
                     error: true,
+                    fallback: false,
                 });
                 self.has_reply = true;
                 self.follow_up = self.conversation_mode;
@@ -604,6 +661,7 @@ impl AskApp {
                 question,
                 answer: answer.clone(),
                 error: false,
+                fallback: false,
             });
             self.has_reply = true;
             self.follow_up = self.conversation_mode;
@@ -1196,7 +1254,15 @@ impl AskApp {
                             );
                         });
                     ui.add_space(12.0);
-                    label_muted(ui, "NOKK", &self.palette);
+                    label_muted(
+                        ui,
+                        if exchange.fallback {
+                            "NOKK DI RISERVA"
+                        } else {
+                            "NOKK"
+                        },
+                        &self.palette,
+                    );
                     ui.add_space(4.0);
                     let color = if exchange.error {
                         self.palette.danger
@@ -1218,7 +1284,15 @@ impl AskApp {
                             ui.label(RichText::new(pending).size(14.0).color(self.palette.text));
                         });
                     ui.add_space(12.0);
-                    label_muted(ui, "NOKK", &self.palette);
+                    label_muted(
+                        ui,
+                        if self.fallback_pending {
+                            "NOKK DI RISERVA"
+                        } else {
+                            "NOKK"
+                        },
+                        &self.palette,
+                    );
                     ui.add_space(4.0);
                     match &self.streaming {
                         Some(text) => {
@@ -1736,6 +1810,19 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(1500);
         assert_eq!(remaining_secs(deadline), 2);
         assert_eq!(remaining_secs(Instant::now() - Duration::from_secs(1)), 0);
+    }
+
+    #[test]
+    fn fallback_only_takes_over_when_the_server_is_unreachable() {
+        let with_key = crate::fallback::FallbackConfig {
+            api_key: "sk-or-test".to_owned(),
+            ..crate::fallback::FallbackConfig::default()
+        };
+        let without_key = crate::fallback::FallbackConfig::default();
+        assert!(should_fallback(true, &with_key));
+        // Il server ha risposto con un errore (per esempio 502/503): niente riserva.
+        assert!(!should_fallback(false, &with_key));
+        assert!(!should_fallback(true, &without_key));
     }
 
     #[test]

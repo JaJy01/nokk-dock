@@ -547,6 +547,13 @@ pub struct Dock {
     ext_remove_pending: Option<String>,
     /// Cartelle per la ricerca file, come testo nel campo delle impostazioni.
     files_text: String,
+    /// Campi di «NOKK di riserva» nelle impostazioni.
+    fallback_key: String,
+    fallback_url: String,
+    fallback_model: String,
+    /// Esito di «Prova chiave» in arrivo dal thread.
+    fallback_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    fallback_test_msg: Option<String>,
 }
 
 impl Dock {
@@ -565,6 +572,7 @@ impl Dock {
         let city = weather.city.clone();
         let tabs = tabs_from(&root);
         let files_text = crate::tools::FilesConfig::raw_text(&root);
+        let fallback = crate::fallback::FallbackConfig::from_value(&root);
         let (inbox, weather_tx) = data::spawn(weather);
         let api_ready = !crate::api::ApiConfig::from_value(&root).api_key.is_empty();
         let layout = Layout::from_config(&root);
@@ -623,6 +631,11 @@ impl Dock {
             extensions_loaded: false,
             ext_remove_pending: None,
             files_text,
+            fallback_key: fallback.api_key.clone(),
+            fallback_url: fallback.provider_url.clone(),
+            fallback_model: fallback.model.clone(),
+            fallback_test_rx: None,
+            fallback_test_msg: None,
         }
     }
 
@@ -1657,6 +1670,12 @@ impl Dock {
         self.tab = self.tabs[0];
         self.city = WeatherSettings::from_value(&self.root).city.clone();
         self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
+        let fallback = crate::fallback::FallbackConfig::from_value(&self.root);
+        self.fallback_key = fallback.api_key.clone();
+        self.fallback_url = fallback.provider_url.clone();
+        self.fallback_model = fallback.model.clone();
+        self.fallback_test_rx = None;
+        self.fallback_test_msg = None;
         let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
         self.set_target(false);
         self.settings_open = 0.0;
@@ -1907,9 +1926,75 @@ impl Dock {
         ui.label(RichText::new(text).size(9.5).color(color));
     }
 
+    /// Scrive i campi di «NOKK di riserva» in `fallback` di dock.json.
+    fn save_fallback(&mut self) {
+        let key = self.fallback_key.trim().to_owned();
+        let url = self.fallback_url.trim().to_owned();
+        let model = self.fallback_model.trim().to_owned();
+        let section = section(&mut self.root, "fallback");
+        let map = match section {
+            Value::Object(map) => Some(map),
+            _ => None,
+        };
+        if let Some(map) = map {
+            if key.is_empty() {
+                map.remove("api_key");
+            }
+            if url.is_empty() {
+                map.remove("provider_url");
+            }
+            if model.is_empty() {
+                map.remove("model");
+            }
+        }
+        if !key.is_empty() {
+            section["api_key"] = Value::String(key);
+        }
+        if !url.is_empty() {
+            section["provider_url"] = Value::String(url);
+        }
+        if !model.is_empty() {
+            section["model"] = Value::String(model);
+        }
+        self.save();
+    }
+
+    /// Avvia «Prova chiave» su un thread: salva i campi e controlla la chiave.
+    fn start_fallback_test(&mut self, ctx: &egui::Context) {
+        if self.fallback_test_rx.is_some() {
+            return;
+        }
+        self.save_fallback();
+        let config = crate::fallback::FallbackConfig::from_value(&self.root);
+        self.fallback_test_msg = Some("Provo la chiave di riserva…".to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.fallback_test_rx = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::fallback::test_key(&config));
+            repaint.request_repaint();
+        });
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
     fn page_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = self.palette.clone();
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        if let Some(rx) = &self.fallback_test_rx {
+            match rx.try_recv() {
+                Ok(Ok(message)) | Ok(Err(message)) => {
+                    self.fallback_test_msg = Some(message);
+                    self.fallback_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.fallback_test_msg = Some("Prova interrotta.".to_owned());
+                    self.fallback_test_rx = None;
+                }
+            }
+        }
         // Lo stato dell'avvio automatico si legge una volta sola: è un processo
         // PowerShell, non una lettura da ripetere a ogni fotogramma.
         if !self.autostart_checked {
@@ -2598,6 +2683,81 @@ impl Dock {
                         self.apply_city();
                     }
                 });
+
+                // NOKK di riserva: chiave OpenRouter, provider e modello.
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("NOKK di riserva")
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+                ui.label(
+                    RichText::new(
+                        "Se il server NOKK è spento o non risponde in 8 secondi, la finestra «Chiedi a NOKK» risponde con la chiave di riserva. Solo testo: niente screenshot né comandi sul desktop.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Chiave OpenRouter")
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
+                    let field = ui.add_sized(
+                        [240.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.fallback_key)
+                            .password(true)
+                            .hint_text("sk-or-v1-…"),
+                    );
+                    let enter = field.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if chip(ui, "Salva", false, &palette) || enter {
+                        self.save_fallback();
+                        self.notice = Some("NOKK di riserva salvato in dock.json.".to_owned());
+                    }
+                    let testing = self.fallback_test_rx.is_some();
+                    if chip(ui, "Prova chiave", false, &palette) && !testing {
+                        self.start_fallback_test(ctx);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Indirizzo provider")
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
+                    ui.add_sized(
+                        [360.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.fallback_url)
+                            .hint_text(crate::fallback::DEFAULT_PROVIDER_URL),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Modello").size(10.0).color(palette.muted),
+                    );
+                    ui.add_sized(
+                        [240.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.fallback_model)
+                            .hint_text(crate::fallback::DEFAULT_MODEL),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Predefiniti: OpenRouter e openai/gpt-4o-mini. Limiti: 800 token di risposta, 4.000 caratteri in ingresso, 30 richieste all'ora. La chiave resta solo in dock.json e non compare nei log.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                if let Some(message) = &self.fallback_test_msg {
+                    ui.label(
+                        RichText::new(message.clone())
+                            .size(9.5)
+                            .color(palette.muted),
+                    );
+                }
+                ui.add_space(2.0);
 
                 ui.label(RichText::new("Versione").size(10.5).color(palette.muted));
                 ui.label(
