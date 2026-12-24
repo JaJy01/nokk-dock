@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "x11"] }
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "glow", "default_fonts", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 serde_json = "1.0.154"
 sysinfo = "0.40.5"

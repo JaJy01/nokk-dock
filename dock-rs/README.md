@@ -588,9 +588,10 @@ caratteri (con la cronologia più recente che entra nello spazio rimasto) e
 sono consentite 30 richieste all'ora, contate in memoria dal dock. Errori
 leggibili per chiave mancante, chiave non valida (401/403), credito esaurito
 (402), troppe richieste (429) e provider irraggiungibile; la chiave non
-compare mai nei messaggi. «Prova chiave» in Impostazioni → NOKK di riserva
-salva i campi e controlla la chiave su `/key` di OpenRouter, senza spendere
-token.
+compare mai nei messaggi. La chiave si scrive nel campo di Impostazioni → NOKK
+di riserva oppure si incolla con Ctrl+V (la finestra usa gli appunti di
+Windows: feature `clipboard` di eframe). «Prova chiave» salva i campi e
+controlla la chiave su `/key` di OpenRouter, senza spendere token.
 
 ## Come arrivano i dati della barra
 
@@ -685,7 +686,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centosettantadue test coprono la parte senza interfaccia: comandi in più
+Centosettantaquattro test coprono la parte senza interfaccia: comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
 processi filtrati e ordinati, ricerca file, appunti, elenco di aiuto, risultati

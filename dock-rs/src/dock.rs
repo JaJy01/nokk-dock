@@ -2704,12 +2704,7 @@ impl Dock {
                             .size(10.0)
                             .color(palette.muted),
                     );
-                    let field = ui.add_sized(
-                        [240.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.fallback_key)
-                            .password(true)
-                            .hint_text("sk-or-v1-…"),
-                    );
+                    let field = fallback_key_field(ui, &mut self.fallback_key);
                     let enter = field.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if chip(ui, "Salva", false, &palette) || enter {
@@ -3062,6 +3057,17 @@ pub fn run(opaque: bool) -> eframe::Result {
 }
 
 // ---------------------------------------------------------------- controlli
+
+/// Campo della chiave di riserva: una riga sola, mascherata. Accetta quello
+/// che si scrive e quello che si incolla con Ctrl+V.
+fn fallback_key_field(ui: &mut egui::Ui, key: &mut String) -> egui::Response {
+    ui.add_sized(
+        [240.0, 24.0],
+        egui::TextEdit::singleline(key)
+            .password(true)
+            .hint_text("sk-or-v1-…"),
+    )
+}
 
 /// Pulsante rotondo dei controlli musicali; `true` se è stato premuto.
 fn control(ui: &mut egui::Ui, icon: &str, primary: bool, palette: &Palette) -> bool {
@@ -3501,6 +3507,78 @@ mod tests {
         let palette = Palette::from_config(&json!({ "theme": { "accent": "#0a0a0a" } }));
         assert!((luminance(palette.accent) - luminance(palette.panel)).abs() > 0.2);
         assert!((luminance(palette.accent) - luminance(palette.on_accent)).abs() > 0.3);
+    }
+
+    /// La chiave di riserva si scrive e si incolla nel suo campo. Se il campo
+    /// non prende il testo (spento, in sola lettura, coperto) il test fallisce.
+    #[test]
+    fn the_fallback_key_field_takes_typing_and_paste() {
+        let ctx = egui::Context::default();
+        let mut key = String::new();
+        let frame = |ctx: &egui::Context,
+                     key: &mut String,
+                     events: Vec<egui::Event>|
+         -> egui::Pos2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(600.0, 200.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut center = egui::Pos2::ZERO;
+            let mut output = ctx.run_ui(input, |ui| {
+                center = fallback_key_field(ui, key).rect.center();
+            });
+            // Senza una finestra vera le texture si buttano via: si dice a egui
+            // che sono state gestite, altrimenti protesta.
+            output.textures_delta.clear();
+            center
+        };
+        let center = frame(&ctx, &mut key, Vec::new());
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(
+            &ctx,
+            &mut key,
+            vec![egui::Event::PointerMoved(center), press(true), press(false)],
+        );
+        frame(
+            &ctx,
+            &mut key,
+            vec![egui::Event::Text("abc".to_owned())],
+        );
+        assert_eq!(key, "abc", "il campo non prende quello che si scrive");
+        frame(
+            &ctx,
+            &mut key,
+            vec![egui::Event::Paste("sk-or-v1-test".to_owned())],
+        );
+        assert_eq!(
+            key, "abcsk-or-v1-test",
+            "il campo non prende quello che si incolla"
+        );
+    }
+
+    /// La finestra usa gli appunti di Windows (feature `clipboard` di eframe):
+    /// senza quella, Ctrl+V non incolla niente in nessun campo, chiave compresa.
+    #[test]
+    fn eframe_enables_the_system_clipboard() {
+        let manifest = include_str!("../Cargo.toml");
+        let eframe = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("eframe ="))
+            .unwrap_or("");
+        assert!(
+            eframe.contains("\"clipboard\""),
+            "eframe deve avere la feature clipboard per incollare la chiave"
+        );
     }
 }
 
