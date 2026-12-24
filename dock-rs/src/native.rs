@@ -595,6 +595,19 @@ pub fn reload_hotkey() {
     HOTKEY_RELOAD.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Attesa tra due tentativi se Windows rifiuta la scorciatoia (per esempio
+/// perché la usa un altro programma che poi si chiude).
+const HOTKEY_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Vero quando è passato il tempo di riprovare a registrare la scorciatoia.
+/// `None` vuol dire che non c'è niente da riprovare (già attiva o non valida).
+pub fn hotkey_retry_due(
+    retry_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    retry_at.is_some_and(|at| now >= at)
+}
+
 /// Stato dell'ultima registrazione, letto dalle Impostazioni.
 #[cfg(windows)]
 static HOTKEY_STATUS: std::sync::Mutex<crate::launcher::HotkeyStatus> =
@@ -645,11 +658,15 @@ pub fn spawn_launcher_hotkey() {
     use crate::launcher::HotkeyStatus;
     std::thread::spawn(|| unsafe {
         let mut registered = false;
-        // All'avvio si registra subito; poi solo quando le Impostazioni lo
-        // chiedono con `reload_hotkey`.
+        // All'avvio si registra subito; poi quando le Impostazioni lo chiedono
+        // con `reload_hotkey` o dopo un rifiuto di Windows, ogni 2 secondi.
         let mut need_register = true;
+        let mut retry_at: Option<std::time::Instant> = None;
         loop {
             if HOTKEY_RELOAD.swap(false, Ordering::Relaxed) {
+                need_register = true;
+            }
+            if !need_register && hotkey_retry_due(retry_at, std::time::Instant::now()) {
                 need_register = true;
             }
             if need_register {
@@ -661,7 +678,10 @@ pub fn spawn_launcher_hotkey() {
                 let path = crate::api::config_path();
                 let (hotkey, parsed) = crate::launcher::hotkey_for_registration(&path);
                 match parsed {
-                    None => set_hotkey_status(HotkeyStatus::Invalid(hotkey)),
+                    None => {
+                        retry_at = None;
+                        set_hotkey_status(HotkeyStatus::Invalid(hotkey));
+                    }
                     Some((mods, vk)) => {
                         if sys::RegisterHotKey(
                             std::ptr::null_mut(),
@@ -671,6 +691,7 @@ pub fn spawn_launcher_hotkey() {
                         ) != 0
                         {
                             registered = true;
+                            retry_at = None;
                             set_hotkey_status(HotkeyStatus::Active(hotkey));
                         } else {
                             let code = sys::GetLastError();
@@ -679,6 +700,7 @@ pub fn spawn_launcher_hotkey() {
                             } else {
                                 set_hotkey_status(HotkeyStatus::Failed(hotkey, code));
                             }
+                            retry_at = Some(std::time::Instant::now() + HOTKEY_RETRY);
                         }
                     }
                 }
@@ -1169,5 +1191,19 @@ mod tests {
         let black = pixel(10, 16);
         assert_eq!(black[3], 255);
         assert!(black[0] < 40);
+    }
+
+    #[test]
+    fn the_launcher_hotkey_retries_every_two_seconds() {
+        let base = std::time::Instant::now();
+        let at = base + HOTKEY_RETRY;
+        // Attiva o non valida: niente da riprovare.
+        assert!(!hotkey_retry_due(None, base));
+        assert!(!hotkey_retry_due(None, at));
+        // Rifiutata da Windows: si aspetta e poi si riprova.
+        assert!(!hotkey_retry_due(Some(at), base));
+        assert!(hotkey_retry_due(Some(at), at));
+        assert!(hotkey_retry_due(Some(at), at + HOTKEY_RETRY));
+        assert_eq!(HOTKEY_RETRY, std::time::Duration::from_secs(2));
     }
 }

@@ -229,7 +229,8 @@ fotogramma era la causa degli scatti su Windows.
   qualunque programma. Impostazioni → Launcher mostra se è attiva o no e il
   motivo (combinazione non valida, già usata da un altro programma, ecc.) e ha
   il pulsante «Prova scorciatoia». Se un altro programma la occupa il dock
-  continua senza. La tray continua ad aprire «Chiedi a NOKK».
+  continua senza e riprova ogni 2 secondi: quando i tasti si liberano la
+  scorciatoia torna attiva da sola. La tray continua ad aprire «Chiedi a NOKK».
 
 L'**ingranaggio** in fondo al rail apre le impostazioni (sotto).
 
@@ -393,7 +394,11 @@ Le estensioni aggiungono comandi al launcher. Ognuna è una cartella in
 `%APPDATA%\NOKK\extensions\<nome>\` (su Linux `~/.config/nokk/extensions/`)
 con `extension.json` (nome, titolo, descrizione, versione, icona e comandi con
 nome, titolo, descrizione, parole chiave, icona, conferma) e uno script tra
-`.ps1`, `.bat`, `.cmd`, `.exe`, `.py`. Il launcher legge la cartella all'avvio,
+`.ps1`, `.bat`, `.cmd`, `.exe`, `.py`. Anche «Chiedi a NOKK» (testo o voce)
+esegue in locale i comandi delle estensioni installate quando la frase comincia
+con il nome dell'estensione («accordatore aiuto», «accordatore la») o con il
+nome di un suo comando unico («accorda il violino»): l'output compare nella
+finestra e non serve il server NOKK. Il launcher legge la cartella all'avvio,
 la controlla ogni secondo (con cache `extensions-cache.json`) e si aggiorna da
 solo quando cambia; in Impostazioni → Estensioni ci sono «Apri cartella»,
 «Ricarica», abilita/disabilita, «Rimuovi» e «Apri README». Una cartella rotta
@@ -759,7 +764,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Duecentotto test coprono la parte senza interfaccia: ricevuti (parsing di
+Duecentodieci test coprono la parte senza interfaccia: ricevuti (parsing di
 `ricevuti.json` con tutti i tipi, file assente o rotto, percorso configurabile,
 voci nuove contro vecchie anche dopo un riavvio, visti e «Segna come letti»,
 azioni per file, link e note, testo delle notifiche), novità (confronto

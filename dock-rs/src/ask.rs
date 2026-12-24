@@ -202,6 +202,251 @@ fn typing_pauses_close(question: &str, focused: bool) -> bool {
     focused || !question.trim().is_empty()
 }
 
+// ---------------------------------------------------------------- estensioni
+// «Chiedi a NOKK» esegue in locale i comandi delle estensioni installate:
+// «accordatore aiuto», «accorda il violino». Senza nome né comando il testo
+// va a NOKK come domanda normale.
+
+/// Comando di estensione scelto per una frase detta a NOKK.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtensionRequest {
+    pub extension_id: String,
+    pub command: String,
+    pub title: String,
+    pub query: String,
+}
+
+fn clean_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|ch: char| !ch.is_alphanumeric())
+                .to_owned()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn is_help_name(name: &str) -> bool {
+    matches!(name.to_lowercase().as_str(), "aiuto" | "help")
+}
+
+fn command_in_extension(
+    ext: &crate::extensions::Extension,
+    rest: &str,
+    raw: &str,
+) -> Option<ExtensionRequest> {
+    let commands = &ext.manifest.commands;
+    let pick = |command: &crate::extensions::ExtensionCommand| {
+        if command.confirm {
+            return None;
+        }
+        Some(ExtensionRequest {
+            extension_id: ext.id.clone(),
+            command: command.name.clone(),
+            title: command.title.clone(),
+            query: raw.to_owned(),
+        })
+    };
+    let rest_words = clean_words(rest);
+    let Some(first) = rest_words.first() else {
+        // Niente altro dopo il nome: mostra l'aiuto, se c'è.
+        return commands
+            .iter()
+            .find(|command| is_help_name(&command.name))
+            .and_then(pick);
+    };
+    if let Some(command) = commands
+        .iter()
+        .find(|command| command.name.to_lowercase() == *first)
+    {
+        return pick(command);
+    }
+    // Parola chiave o parola del titolo del comando: «imposta» → frequenza,
+    // «elenca» → note.
+    if first.chars().count() >= 4 {
+        let mut hits: Vec<&crate::extensions::ExtensionCommand> = Vec::new();
+        for command in commands {
+            let mut words: Vec<String> = command
+                .keywords
+                .iter()
+                .flat_map(|keyword| clean_words(keyword))
+                .collect();
+            words.extend(clean_words(&command.title));
+            if words.iter().any(|word| word == first) {
+                hits.push(command);
+            }
+        }
+        if hits.len() == 1 {
+            return pick(hits[0]);
+        }
+    }
+    // Comando predefinito: il primo che non sia l'aiuto.
+    commands
+        .iter()
+        .find(|command| !is_help_name(&command.name))
+        .and_then(pick)
+}
+
+/// Comando di un'estensione chiesto a parole: la frase deve cominciare con il
+/// nome o il titolo dell'estensione («accordatore …») o con il nome di un suo
+/// comando unico tra le estensioni («accorda il violino»).
+pub fn match_extension_command(
+    query: &str,
+    extensions: &[crate::extensions::Extension],
+) -> Option<ExtensionRequest> {
+    let raw = query.trim();
+    let words = clean_words(raw);
+    let first = words.first()?.clone();
+    let usable: Vec<&crate::extensions::Extension> = extensions
+        .iter()
+        .filter(|ext| ext.enabled && ext.error.is_none())
+        .collect();
+    // 1. Nome, titolo o id dell'estensione all'inizio della frase.
+    let mut named: Option<(&crate::extensions::Extension, usize)> = None;
+    for ext in &usable {
+        let mut names = vec![
+            ext.id.to_lowercase(),
+            ext.manifest.name.to_lowercase(),
+            ext.manifest.title.to_lowercase(),
+        ];
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        names.dedup();
+        for name in names {
+            let name_words = clean_words(&name);
+            if name_words.is_empty() || name_words.len() > words.len() {
+                continue;
+            }
+            if name_words.iter().zip(&words).all(|(a, b)| a == b)
+                && named.map(|(_, len)| name_words.len() > len).unwrap_or(true)
+            {
+                named = Some((ext, name_words.len()));
+            }
+        }
+    }
+    if let Some((ext, len)) = named {
+        let rest = words[len..].join(" ");
+        return command_in_extension(ext, &rest, raw);
+    }
+    // 2. Nome del comando all'inizio della frase, se è lungo (almeno 5
+    // lettere, così «note» da sola resta una domanda) e unico.
+    if first.chars().count() >= 5 {
+        let mut hits = Vec::new();
+        for ext in &usable {
+            for command in &ext.manifest.commands {
+                if command.name.to_lowercase() == first && !command.confirm {
+                    hits.push((*ext, command));
+                }
+            }
+        }
+        if hits.len() == 1 {
+            let (ext, command) = hits[0];
+            return Some(ExtensionRequest {
+                extension_id: ext.id.clone(),
+                command: command.name.clone(),
+                title: command.title.clone(),
+                query: raw.to_owned(),
+            });
+        }
+    }
+    None
+}
+
+/// Cerca il comando di estensione per una frase, leggendo `dock.json` e la
+/// cartella delle estensioni.
+pub fn extension_command_for(
+    query: &str,
+    config_path: &std::path::Path,
+) -> Option<ExtensionRequest> {
+    let config = crate::extensions::ExtensionsConfig::from_file(config_path);
+    let dir = crate::extensions::extensions_dir(config_path);
+    let extensions = crate::extensions::discover_extensions(&dir, &config.disabled);
+    match_extension_command(query, &extensions)
+}
+
+/// Testo leggibile dall'output di un'estensione: il testo intero, le voci
+/// dell'elenco o l'errore.
+pub fn extension_reply_text(title: &str, output: &crate::extensions::ExtensionOutput) -> String {
+    match output {
+        crate::extensions::ExtensionOutput::Text(text) => {
+            if text.trim().is_empty() {
+                format!("{title}: nessun risultato.")
+            } else {
+                text.trim().to_owned()
+            }
+        }
+        crate::extensions::ExtensionOutput::List(items) => {
+            if items.is_empty() {
+                return format!("{title}: nessun risultato.");
+            }
+            items
+                .iter()
+                .map(|item| {
+                    let subtitle = item.subtitle.trim();
+                    if subtitle.is_empty() {
+                        item.title.trim().to_owned()
+                    } else {
+                        format!("{} — {}", item.title.trim(), subtitle)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        crate::extensions::ExtensionOutput::Error(error) => error.clone(),
+    }
+}
+
+/// Esegue il comando e restituisce il testo da mostrare nella finestra.
+pub fn run_extension_request(request: &ExtensionRequest, config_path: &std::path::Path) -> String {
+    let config = crate::extensions::ExtensionsConfig::from_file(config_path);
+    let dir = crate::extensions::extensions_dir(config_path);
+    let extensions = crate::extensions::discover_extensions(&dir, &config.disabled);
+    let Some(extension) = extensions
+        .into_iter()
+        .find(|entry| entry.id == request.extension_id)
+    else {
+        return format!("Estensione «{}» non trovata.", request.extension_id);
+    };
+    if !extension.enabled {
+        return format!("L'estensione «{}» è disabilitata.", request.extension_id);
+    }
+    if let Some(error) = &extension.error {
+        return error.clone();
+    }
+    let Some(definition) = extension
+        .manifest
+        .commands
+        .iter()
+        .find(|entry| entry.name == request.command)
+    else {
+        return format!(
+            "Comando «{}» non trovato nell'estensione «{}».",
+            request.command, request.extension_id
+        );
+    };
+    let Some(script) = &extension.script else {
+        return "Script dell'estensione mancante.".to_owned();
+    };
+    let seconds = definition
+        .timeout
+        .or(extension.manifest.timeout)
+        .unwrap_or(config.timeout)
+        .clamp(
+            crate::extensions::MIN_TIMEOUT,
+            crate::extensions::MAX_TIMEOUT,
+        );
+    let output = crate::extensions::run_extension(
+        script,
+        &extension.dir,
+        &definition.name,
+        &request.query,
+        Duration::from_secs(seconds),
+        crate::launcher::current_platform(),
+    );
+    let parsed = crate::extensions::interpret_output(&output, seconds);
+    extension_reply_text(&definition.title, &parsed)
+}
+
 // ---------------------------------------------------------------- avvio
 
 struct Args {
@@ -410,6 +655,12 @@ impl AskApp {
         // anche senza server NOKK e non passano dall'API.
         if let Some(request) = crate::desktop::parse(&text) {
             self.submit_desktop(ctx, text, request);
+            return;
+        }
+        // Anche i comandi delle estensioni installate girano in locale:
+        // «accordatore aiuto», «accorda il violino».
+        if let Some(request) = extension_command_for(&text, &self.config_path) {
+            self.start_extension_job(ctx, text, request);
             return;
         }
         if !self.api.configured() {
@@ -627,6 +878,42 @@ impl AskApp {
                     let _ = tx.send(AskEvent::Error(message));
                 }
             }
+            repaint.request_repaint();
+        });
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+
+    /// Esegue un comando di estensione chiesto a NOKK: lo script gira su un
+    /// thread, la finestra resta viva e alla fine mostra l'output.
+    fn start_extension_job(
+        &mut self,
+        ctx: &egui::Context,
+        question: String,
+        request: ExtensionRequest,
+    ) {
+        if self.voice.take().is_some() {
+            crate::voice::notify_settings_changed();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.worker = Some(rx);
+        self.busy = true;
+        self.desktop_running = false;
+        self.pending = Some(question);
+        self.streaming = None;
+        self.attachment = None;
+        self.approval = None;
+        self.follow_up = false;
+        self.idle_deadline = None;
+        self.fallback_pending = false;
+        self.status = "Eseguo il comando dell'estensione…".to_owned();
+        let config_path = self.config_path.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AskEvent::Status(
+                "Eseguo il comando dell'estensione…".to_owned(),
+            ));
+            let reply = run_extension_request(&request, &config_path);
+            let _ = tx.send(AskEvent::Reply(reply));
             repaint.request_repaint();
         });
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -1832,5 +2119,193 @@ mod tests {
         assert!(typing_pauses_close("ciao", true));
         assert!(!typing_pauses_close("", false));
         assert!(!typing_pauses_close("   ", false));
+    }
+
+    fn accordatore_command(
+        name: &str,
+        title: &str,
+        keywords: &[&str],
+        confirm: bool,
+    ) -> crate::extensions::ExtensionCommand {
+        crate::extensions::ExtensionCommand {
+            name: name.to_owned(),
+            title: title.to_owned(),
+            description: String::new(),
+            keywords: keywords.iter().map(|word| (*word).to_owned()).collect(),
+            icon: String::new(),
+            confirm,
+            timeout: None,
+        }
+    }
+
+    fn accordatore_extension() -> crate::extensions::Extension {
+        use crate::extensions::{Extension, Manifest};
+        Extension {
+            id: "accordatore".to_owned(),
+            dir: std::path::PathBuf::from("/tmp/ext/accordatore"),
+            manifest: Manifest {
+                name: "accordatore".to_owned(),
+                title: "Accordatore".to_owned(),
+                description: String::new(),
+                version: "1.1.0".to_owned(),
+                icon: "AC".to_owned(),
+                script: Some("accordatore.ps1".to_owned()),
+                timeout: Some(20),
+                commands: vec![
+                    accordatore_command(
+                        "suona",
+                        "Accordatore: suona una nota",
+                        &["accordatore", "la", "nota", "violino"],
+                        false,
+                    ),
+                    accordatore_command(
+                        "accorda",
+                        "Accordatore: accorda il violino",
+                        &["accorda", "corde", "violino"],
+                        false,
+                    ),
+                    accordatore_command(
+                        "frequenza",
+                        "Accordatore: imposta il La",
+                        &["imposta", "frequenza", "la"],
+                        false,
+                    ),
+                    accordatore_command(
+                        "note",
+                        "Accordatore: elenca le note",
+                        &["note", "scala"],
+                        false,
+                    ),
+                    accordatore_command("aiuto", "Accordatore", &["aiuto", "come"], false),
+                ],
+            },
+            script: Some(std::path::PathBuf::from(
+                "/tmp/ext/accordatore/accordatore.ps1",
+            )),
+            enabled: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn accordatore_requests_pick_the_right_command() {
+        let all = vec![accordatore_extension()];
+        let command = |text: &str| {
+            match_extension_command(text, &all).map(|request| request.command)
+        };
+        assert_eq!(command("accordatore aiuto").as_deref(), Some("aiuto"));
+        assert_eq!(command("Accordatore").as_deref(), Some("aiuto"));
+        assert_eq!(command("accordatore accorda").as_deref(), Some("accorda"));
+        assert_eq!(command("accorda").as_deref(), Some("accorda"));
+        assert_eq!(command("accorda il violino").as_deref(), Some("accorda"));
+        assert_eq!(
+            command("Accorda al fielino.").as_deref(),
+            Some("accorda")
+        );
+        assert_eq!(command("accordatore la").as_deref(), Some("suona"));
+        assert_eq!(command("accordatore mi 5").as_deref(), Some("suona"));
+        assert_eq!(command("accordatore note").as_deref(), Some("note"));
+        assert_eq!(
+            command("accordatore elenca le note").as_deref(),
+            Some("note")
+        );
+        assert_eq!(
+            command("accordatore imposta il La a 442").as_deref(),
+            Some("frequenza")
+        );
+        let request = match_extension_command("Accordatore aiuto", &all).unwrap();
+        assert_eq!(request.extension_id, "accordatore");
+        assert_eq!(request.title, "Accordatore");
+        assert_eq!(request.query, "Accordatore aiuto");
+    }
+
+    #[test]
+    fn normal_questions_are_not_extension_commands() {
+        let all = vec![accordatore_extension()];
+        for text in [
+            "",
+            "la",
+            "note",
+            "come si fa una torta",
+            "che ore sono",
+            "metti la musica",
+            "accordo",
+            "accordatorex aiuto",
+        ] {
+            assert!(
+                match_extension_command(text, &all).is_none(),
+                "«{text}» non deve diventare un comando di estensione"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_or_ambiguous_extensions_do_not_run() {
+        use crate::extensions::{Extension, Manifest};
+        let mut disabled = accordatore_extension();
+        disabled.enabled = false;
+        assert!(match_extension_command("accordatore aiuto", &[disabled]).is_none());
+        let mut broken = accordatore_extension();
+        broken.error = Some("script mancante".to_owned());
+        assert!(match_extension_command("accorda il violino", &[broken]).is_none());
+        // Un comando con conferma non parte da solo.
+        let mut confirmed = accordatore_extension();
+        for command in &mut confirmed.manifest.commands {
+            if command.name == "accorda" {
+                command.confirm = true;
+            }
+        }
+        assert!(match_extension_command("accorda il violino", &[confirmed]).is_none());
+        // Nome del comando uguale in due estensioni: senza nome non si sceglie.
+        let first = accordatore_extension();
+        let second = Extension {
+            id: "altra".to_owned(),
+            dir: std::path::PathBuf::from("/tmp/ext/altra"),
+            manifest: Manifest {
+                name: "altra".to_owned(),
+                title: "Altra".to_owned(),
+                commands: vec![accordatore_command(
+                    "accorda",
+                    "Altra: accorda",
+                    &["accorda"],
+                    false,
+                )],
+                ..Manifest::default()
+            },
+            script: Some(std::path::PathBuf::from("/tmp/ext/altra/a.ps1")),
+            enabled: true,
+            error: None,
+        };
+        assert!(match_extension_command("accorda il violino", &[first.clone(), second.clone()]).is_none());
+        // Con il nome dell'estensione si sceglie quella giusta.
+        let request = match_extension_command("altra accorda", &[first, second]).unwrap();
+        assert_eq!(request.extension_id, "altra");
+    }
+
+    #[test]
+    fn extension_output_becomes_chat_text() {
+        use crate::extensions::{ExtensionItem, ExtensionItemAction, ExtensionOutput};
+        let text = extension_reply_text(
+            "Accordatore",
+            &ExtensionOutput::Text("La4 - 440.00 Hz".to_owned()),
+        );
+        assert_eq!(text, "La4 - 440.00 Hz");
+        let empty = extension_reply_text("Accordatore", &ExtensionOutput::Text(String::new()));
+        assert!(empty.contains("nessun risultato"));
+        let list = extension_reply_text(
+            "Store",
+            &ExtensionOutput::List(vec![ExtensionItem {
+                title: "Timer".to_owned(),
+                subtitle: "Avvia timer".to_owned(),
+                icon: "T".to_owned(),
+                action: ExtensionItemAction::None,
+            }]),
+        );
+        assert_eq!(list, "Timer — Avvia timer");
+        let error = extension_reply_text(
+            "Accordatore",
+            &ExtensionOutput::Error("Errore dell'estensione: boom".to_owned()),
+        );
+        assert_eq!(error, "Errore dell'estensione: boom");
     }
 }
