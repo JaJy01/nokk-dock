@@ -477,6 +477,12 @@ configurazione del dock.
     "timeout": 240,
     "desktop": "off"
   },
+  "fallback": {
+    "enabled": true,
+    "api_key_protected": "AQAAANCMnd8…",
+    "provider_url": "https://openrouter.ai/api/v1/chat/completions",
+    "model": "openrouter/free"
+  },
   "weather": {
     "city": "Roma",
     "latitude": null,
@@ -522,6 +528,11 @@ configurazione del dock.
 | `nokk.mode` | vuoto | modalità passata nel payload (`codice`, `studio`, `analista`) |
 | `nokk.timeout` | `240` | secondi massimi di attesa per l'intera richiesta (30–900) |
 | `nokk.desktop` | `off` | controllo del desktop nella dock, senza server NOKK: `off` (spento, nessuna azione), `ask` (chiede conferma prima di ogni azione nel pannello «Chiedi a NOKK») o `on` (acceso). Si cambia da Impostazioni → Controllo del desktop e vale subito. Le ultime 20 azioni finiscono in `desktop-log.json` accanto a `dock.json`; «Ferma» scrive `desktop-stop` e interrompe l'azione in corso |
+| `fallback.enabled` | `true` | usa NOKK di riserva quando il server NOKK non si raggiunge o non risponde in 8 secondi |
+| `fallback.api_key_protected` | vuoto | chiave OpenRouter per NOKK di riserva (header `Authorization: Bearer`), protetta con DPAPI di Windows (utente corrente, base64). Si salva da sola da Impostazioni → NOKK di riserva; senza chiave resta il percorso normale. Non compare mai fuori dal campo mascherato, né nei log né negli errori |
+| `fallback.api_key` | vuoto | ripiego in chiaro della chiave: si legge se presente (file già esistenti) e si scrive solo fuori da Windows o se DPAPI non riesce. Non compare mai fuori dal campo mascherato, né nei log né negli errori |
+| `fallback.provider_url` | `https://openrouter.ai/api/v1/chat/completions` | indirizzo del provider di riserva (deve finire con `/chat/completions`) |
+| `fallback.model` | `openrouter/free` | modello del provider di riserva; sono ammessi solo modelli gratuiti di OpenRouter: id che finisce con `:free` oppure il router `openrouter/free`. Un modello a pagamento viene rifiutato senza chiamare OpenRouter |
 | `weather.city` | `Roma` | città geocodificata da Open-Meteo |
 | `weather.latitude` / `longitude` | vuoti | se presenti saltano la geocodifica |
 | `weather.units` | `metric` | `metric` o `imperial` (°C/°F, km/h/mph) |
@@ -569,6 +580,43 @@ mancante» nel footer. La chiave non finisce mai nei log.
    diventano messaggi leggibili.
 4. Ogni errore HTTP è tradotto come nel dock Python: 401 «Chiave API non
    valida…», 429 «Troppe richieste…», 5xx errore interno.
+
+## NOKK di riserva
+
+Se il server NOKK è spento, non si raggiunge o non risponde entro 8 secondi
+all'avvio della richiesta, e la sezione `fallback` ha una chiave, la finestra
+«Chiedi a NOKK» risponde con OpenRouter e mostra l'etichetta «NOKK di
+riserva». Se il server risponde con un errore HTTP (per esempio 401 o 502/503)
+non si passa alla riserva. La riserva manda solo testo (`POST
+{provider_url}` con `Authorization: Bearer`, `max_tokens: 800`): niente
+screenshot, niente comandi desktop e niente approvazioni; le domande a voce
+funzionano in riserva solo se il server vocale locale (`voice.stt_url`,
+`voice_server.py`) trascrive la domanda. La domanda viene accorciata a 4.000
+caratteri (con la cronologia più recente che entra nello spazio rimasto) e
+sono consentite 30 richieste all'ora, contate in memoria dal dock.
+
+Solo modelli gratuiti: il modello predefinito è `openrouter/free` (il router
+dei modelli gratuiti di OpenRouter, verificato su `https://openrouter.ai/api/v1/models`).
+Un modello è accettato solo se l'id finisce con `:free` o è `openrouter/free`;
+un modello a pagamento non viene chiamato: la finestra e «Prova chiave»
+mostrano l'errore «Sono ammessi solo modelli gratuiti di OpenRouter…». La
+risposta chiede al massimo 800 token; l'errore 429 di OpenRouter (troppe
+richieste ai modelli gratuiti) è spiegato in italiano.
+
+Errori
+leggibili per chiave mancante, chiave non valida (401/403), credito esaurito
+(402), troppe richieste (429), modello non gratuito e provider irraggiungibile;
+la chiave non compare mai nei messaggi. La chiave si scrive nel campo di
+Impostazioni → NOKK di riserva oppure si incolla con Ctrl+V (la finestra usa
+gli appunti di Windows: feature `clipboard` di eframe). Su Windows si salva
+protetta con DPAPI (utente corrente) in `fallback.api_key_protected`; fuori da
+Windows, o se DPAPI non riesce, resta in chiaro in `fallback.api_key`, sempre
+solo nel file e nel campo mascherato. Una chiave già presente in
+`fallback.api_key` si legge ancora. «Prova chiave» salva i campi e controlla la
+chiave su `/key` di OpenRouter, senza spendere token; su altri provider manda
+una richiesta di prova con 1 token a un modello gratuito. Anche `nokk.api_key`
+resta in chiaro in `dock.json`: è la chiave del server NOKK locale e non è
+stata toccata.
 
 ## Come arrivano i dati della barra
 
@@ -654,6 +702,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/native.rs` | ritocco alla finestra nativa (cornice e ombra), scorciatoia globale e priorità del processo |
 | `src/power.rs` | risparmio di RAM e CPU: permessi di uso lungo, rilevamento gioco, priorità |
 | `src/api.rs` | lettura di `dock.json`, client HTTP, polling dei job, traduzione errori |
+| `src/fallback.rs` | NOKK di riserva: client OpenRouter, solo modelli gratuiti (`:free` o `openrouter/free`), chiave protetta con DPAPI su Windows, limite di 30 richieste all'ora, prova chiave, errori senza la chiave |
 | `build.rs` | scrive il commit git nel binario, per la versione nelle impostazioni |
 
 ## Test
@@ -662,7 +711,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centosessantuno test coprono la parte senza interfaccia: comandi in più
+Centottantasei test coprono la parte senza interfaccia: comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti e a
 blocchi, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
@@ -689,7 +738,16 @@ nella richiesta di chat, chiusura a 10
 secondi sospesa mentre si scrive, risposta diretta senza job, polling fino a
 `complete` con `X-API-Key` e cronologia, 401 tradotto, chiave mancante,
 allegato in base64,
-cronologia nell'ordine giusto, default quando il file non c'è, parse di
+cronologia nell'ordine giusto, attesa iniziale di 8 secondi e distinzione fra
+server irraggiungibile ed errore HTTP, NOKK di riserva (lettura di `fallback`,
+chiave mancante, `Authorization: Bearer`, modello e `max_tokens`, risposta,
+401/403/429 tradotti con messaggio chiaro sui modelli gratuiti, chiave mai
+negli errori, sola allowlist dei modelli gratuiti (`:free` e `openrouter/free`),
+modello a pagamento rifiutato senza chiamare il provider, lettura di
+`api_key_protected` o di `api_key` in chiaro, salvataggio protetto o di
+ripiego, limite di 30 richieste all'ora,
+taglio a 4.000 caratteri con cronologia, solo testo, prova chiave su `/key`),
+default quando il file non c'è, parse di
 `playerctl`, codici meteo con icona ed etichetta, formati di ora e data in
 italiano, metadati incompleti, posizione/durata che diventano progresso e
 «2:03 / 5:37», traccia senza durata, decodifica dei `file://` con `%20`,

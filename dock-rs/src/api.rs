@@ -15,6 +15,29 @@ use serde_json::{json, Map, Value};
 pub const API_PREFIX: &str = "/api/v1";
 /// Ogni quanto interrogare un job in corso.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(700);
+/// Attesa iniziale del server prima di passare a NOKK di riserva.
+pub const FIRST_WAIT: Duration = Duration::from_secs(8);
+
+/// Esito della richiesta: `Unreachable` se il server non si raggiunge o non
+/// risponde entro l'attesa iniziale; `Other` se ha risposto con un errore.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AskError {
+    Unreachable(String),
+    Other(String),
+}
+
+impl AskError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unreachable(message) | Self::Other(message) => message.clone(),
+        }
+    }
+
+    /// Vero se la riserva può prendere il posto del server.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+    }
+}
 
 /// Impostazioni lette da `dock.json` (sezione `nokk`).
 #[derive(Clone, Debug)]
@@ -146,6 +169,8 @@ pub fn image_from_file(path: &str) -> Result<ImageData, String> {
 pub enum AskEvent {
     Status(String),
     Partial(String),
+    /// La risposta in arrivo viene da NOKK di riserva.
+    Fallback,
     Reply(String),
     Error(String),
 }
@@ -349,13 +374,43 @@ pub fn ask(
     history: &[(String, String)],
     on_event: &dyn Fn(AskEvent),
 ) -> Result<String, String> {
+    ask_ex(config, text, image, history, on_event).map_err(|error| error.message())
+}
+
+/// Come `ask`, ma distingue il server irraggiungibile (o muto per 8 secondi)
+/// dagli errori HTTP: solo il primo caso può passare a NOKK di riserva.
+pub fn ask_ex(
+    config: &ApiConfig,
+    text: &str,
+    image: Option<&ImageData>,
+    history: &[(String, String)],
+    on_event: &dyn Fn(AskEvent),
+) -> Result<String, AskError> {
+    ask_ex_with_first_wait(config, FIRST_WAIT, text, image, history, on_event)
+}
+
+pub(crate) fn ask_ex_with_first_wait(
+    config: &ApiConfig,
+    first_wait: Duration,
+    text: &str,
+    image: Option<&ImageData>,
+    history: &[(String, String)],
+    on_event: &dyn Fn(AskEvent),
+) -> Result<String, AskError> {
     if config.base_url.trim().is_empty() {
-        return Err("Indica l'indirizzo di NOKK in dock.json.".to_owned());
+        return Err(AskError::Other(
+            "Indica l'indirizzo di NOKK in dock.json.".to_owned(),
+        ));
     }
     if config.api_key.trim().is_empty() {
-        return Err("Chiave API mancante: creala in NOKK → Impostazioni → API.".to_owned());
+        return Err(AskError::Other(
+            "Chiave API mancante: creala in NOKK → Impostazioni → API.".to_owned(),
+        ));
     }
     let timeout = config.timeout;
+    // La prima risposta (o l'avvio del job) deve arrivare entro l'attesa
+    // iniziale; dopo, il polling usa il timeout normale.
+    let first_agent = agent(timeout.min(first_wait));
     let agent = agent(timeout);
     let mut payload = Map::new();
     payload.insert("messages".to_owned(), json!(messages(text, image, history)));
@@ -366,19 +421,22 @@ pub fn ask(
     let url = format!("{}{API_PREFIX}/chat", config.base_url);
     on_event(AskEvent::Status("NOKK sta pensando…".to_owned()));
     let (status, body) = call(
-        &agent,
+        &first_agent,
         "POST",
         &url,
         &config.api_key,
         Some(&payload),
-    )?;
+    )
+    .map_err(AskError::Unreachable)?;
     if status >= 400 {
-        return Err(error_message(status, &body));
+        return Err(AskError::Other(error_message(status, &body)));
     }
     let Some(job_id) = body.get("job_id").map(|value| value.to_string()) else {
         return match body.get("reply").and_then(Value::as_str) {
             Some(reply) if !reply.is_empty() => Ok(reply.to_owned()),
-            _ => Err("NOKK non ha avviato la richiesta.".to_owned()),
+            _ => Err(AskError::Other(
+                "NOKK non ha avviato la richiesta.".to_owned(),
+            )),
         };
     };
     let job_id = job_id.trim_matches('"').to_owned();
@@ -391,14 +449,15 @@ fn wait_job(
     job_id: &str,
     timeout: Duration,
     on_event: &dyn Fn(AskEvent),
-) -> Result<String, String> {
+) -> Result<String, AskError> {
     let deadline = Instant::now() + timeout;
     let mut last_partial = String::new();
     let url = format!("{}{API_PREFIX}/jobs/{job_id}", config.base_url);
     while Instant::now() < deadline {
-        let (status, body) = call(agent, "GET", &url, &config.api_key, None)?;
+        let (status, body) = call(agent, "GET", &url, &config.api_key, None)
+            .map_err(AskError::Unreachable)?;
         if status >= 400 {
-            return Err(error_message(status, &body));
+            return Err(AskError::Other(error_message(status, &body)));
         }
         match body.get("status").and_then(Value::as_str) {
             Some("complete") => {
@@ -414,13 +473,17 @@ fn wait_job(
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .unwrap_or("NOKK non è riuscito a rispondere.");
-                return Err(message.to_owned());
+                return Err(AskError::Other(message.to_owned()));
             }
-            Some("cancelled") => return Err("Richiesta annullata.".to_owned()),
+            Some("cancelled") => {
+                return Err(AskError::Other("Richiesta annullata.".to_owned()));
+            }
             Some("awaiting_approval") => {
-                return Err("NOKK attende l'approvazione di un comando: aprilo nel \
+                return Err(AskError::Other(
+                    "NOKK attende l'approvazione di un comando: aprilo nel \
                             browser per confermare, poi riprova."
-                    .to_owned());
+                        .to_owned(),
+                ));
             }
             _ => {
                 let partial = body
@@ -435,7 +498,9 @@ fn wait_job(
         }
         std::thread::sleep(POLL_INTERVAL);
     }
-    Err("NOKK non ha risposto entro il tempo massimo. Controlla la pagina di NOKK.".to_owned())
+    Err(AskError::Other(
+        "NOKK non ha risposto entro il tempo massimo. Controlla la pagina di NOKK.".to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -600,6 +665,60 @@ mod tests {
         let messages = messages("Guarda", Some(&image), &[]);
         assert!(messages[0]["attachments"][0]["data"].is_string());
         let _ = std::fs::remove_file(&temp);
+    }
+
+    #[test]
+    fn the_first_wait_is_eight_seconds() {
+        assert_eq!(FIRST_WAIT, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn connection_error_is_unreachable_for_the_fallback() {
+        let config = ApiConfig {
+            base_url: "http://127.0.0.1:1".to_owned(),
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let error = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap_err();
+        assert!(error.is_unreachable(), "{error:?}");
+    }
+
+    #[test]
+    fn http_error_does_not_trigger_the_fallback() {
+        let (base, _requests) = serve(vec![(503, r#"{"error":"provider giu"}"#)]);
+        let error = ask_ex(&config(base), "Ciao", None, &[], &|_event| {}).unwrap_err();
+        assert!(!error.is_unreachable(), "{error:?}");
+        assert!(error.message().contains("provider giu"), "{error:?}");
+    }
+
+    #[test]
+    fn silent_server_is_unreachable_after_the_first_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(600));
+                let mut stream = stream;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+        let config = ApiConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let started = Instant::now();
+        let error = ask_ex_with_first_wait(
+            &config,
+            Duration::from_millis(120),
+            "Ciao",
+            None,
+            &[],
+            &|_event| {},
+        )
+        .unwrap_err();
+        assert!(error.is_unreachable(), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

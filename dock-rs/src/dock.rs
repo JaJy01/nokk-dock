@@ -547,6 +547,13 @@ pub struct Dock {
     ext_remove_pending: Option<String>,
     /// Cartelle per la ricerca file, come testo nel campo delle impostazioni.
     files_text: String,
+    /// Campi di «NOKK di riserva» nelle impostazioni.
+    fallback_key: String,
+    fallback_url: String,
+    fallback_model: String,
+    /// Esito di «Prova chiave» in arrivo dal thread.
+    fallback_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    fallback_test_msg: Option<String>,
 }
 
 impl Dock {
@@ -565,6 +572,7 @@ impl Dock {
         let city = weather.city.clone();
         let tabs = tabs_from(&root);
         let files_text = crate::tools::FilesConfig::raw_text(&root);
+        let fallback = crate::fallback::FallbackConfig::from_value(&root);
         let (inbox, weather_tx) = data::spawn(weather);
         let api_ready = !crate::api::ApiConfig::from_value(&root).api_key.is_empty();
         let layout = Layout::from_config(&root);
@@ -623,6 +631,11 @@ impl Dock {
             extensions_loaded: false,
             ext_remove_pending: None,
             files_text,
+            fallback_key: fallback.api_key.clone(),
+            fallback_url: fallback.provider_url.clone(),
+            fallback_model: fallback.model.clone(),
+            fallback_test_rx: None,
+            fallback_test_msg: None,
         }
     }
 
@@ -1657,6 +1670,12 @@ impl Dock {
         self.tab = self.tabs[0];
         self.city = WeatherSettings::from_value(&self.root).city.clone();
         self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
+        let fallback = crate::fallback::FallbackConfig::from_value(&self.root);
+        self.fallback_key = fallback.api_key.clone();
+        self.fallback_url = fallback.provider_url.clone();
+        self.fallback_model = fallback.model.clone();
+        self.fallback_test_rx = None;
+        self.fallback_test_msg = None;
         let _ = self.weather_tx.send(WeatherSettings::from_value(&self.root));
         self.set_target(false);
         self.settings_open = 0.0;
@@ -1907,9 +1926,67 @@ impl Dock {
         ui.label(RichText::new(text).size(9.5).color(color));
     }
 
+    /// Scrive i campi di «NOKK di riserva» in `fallback` di dock.json. La
+    /// chiave, su Windows, va protetta con DPAPI (`api_key_protected`).
+    fn save_fallback(&mut self) {
+        let key = self.fallback_key.trim().to_owned();
+        let url = self.fallback_url.trim().to_owned();
+        let model = self.fallback_model.trim().to_owned();
+        let section = section(&mut self.root, "fallback");
+        if let Some(map) = section.as_object_mut() {
+            if url.is_empty() {
+                map.remove("provider_url");
+            }
+            if model.is_empty() {
+                map.remove("model");
+            }
+        }
+        crate::fallback::save_key(section, &key);
+        if !url.is_empty() {
+            section["provider_url"] = Value::String(url);
+        }
+        if !model.is_empty() {
+            section["model"] = Value::String(model);
+        }
+        self.save();
+    }
+
+    /// Avvia «Prova chiave» su un thread: salva i campi e controlla la chiave.
+    fn start_fallback_test(&mut self, ctx: &egui::Context) {
+        if self.fallback_test_rx.is_some() {
+            return;
+        }
+        self.save_fallback();
+        let config = crate::fallback::FallbackConfig::from_value(&self.root);
+        self.fallback_test_msg = Some("Provo la chiave di riserva…".to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.fallback_test_rx = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::fallback::test_key(&config));
+            repaint.request_repaint();
+        });
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
     fn page_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = self.palette.clone();
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        if let Some(rx) = &self.fallback_test_rx {
+            match rx.try_recv() {
+                Ok(Ok(message)) | Ok(Err(message)) => {
+                    self.fallback_test_msg = Some(message);
+                    self.fallback_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.fallback_test_msg = Some("Prova interrotta.".to_owned());
+                    self.fallback_test_rx = None;
+                }
+            }
+        }
         // Lo stato dell'avvio automatico si legge una volta sola: è un processo
         // PowerShell, non una lettura da ripetere a ogni fotogramma.
         if !self.autostart_checked {
@@ -2599,6 +2676,78 @@ impl Dock {
                     }
                 });
 
+                // NOKK di riserva: chiave OpenRouter, provider e modello.
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("NOKK di riserva")
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+                ui.label(
+                    RichText::new(
+                        "Se il server NOKK è spento o non risponde in 8 secondi, la finestra «Chiedi a NOKK» risponde con la chiave di riserva. Solo testo: niente screenshot né comandi sul desktop.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Chiave OpenRouter")
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
+                    let field = fallback_key_field(ui, &mut self.fallback_key);
+                    let enter = field.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if chip(ui, "Salva", false, &palette) || enter {
+                        self.save_fallback();
+                        self.notice = Some("NOKK di riserva salvato in dock.json.".to_owned());
+                    }
+                    let testing = self.fallback_test_rx.is_some();
+                    if chip(ui, "Prova chiave", false, &palette) && !testing {
+                        self.start_fallback_test(ctx);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Indirizzo provider")
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
+                    ui.add_sized(
+                        [360.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.fallback_url)
+                            .hint_text(crate::fallback::DEFAULT_PROVIDER_URL),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Modello (solo gratuiti: :free o openrouter/free)")
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
+                    ui.add_sized(
+                        [240.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.fallback_model)
+                            .hint_text(crate::fallback::DEFAULT_MODEL),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Predefiniti: OpenRouter e openrouter/free. Sono ammessi solo modelli gratuiti (id che finisce con :free o openrouter/free): un modello a pagamento non viene chiamato e mostra un errore. Limiti: 800 token di risposta, 4.000 caratteri in ingresso, 30 richieste all'ora; l'errore 429 di OpenRouter è spiegato in italiano. Su Windows la chiave è protetta con DPAPI in dock.json (api_key_protected), resta nel campo mascherato e non compare nei log né negli errori.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                if let Some(message) = &self.fallback_test_msg {
+                    ui.label(
+                        RichText::new(message.clone())
+                            .size(9.5)
+                            .color(palette.muted),
+                    );
+                }
+                ui.add_space(2.0);
+
                 ui.label(RichText::new("Versione").size(10.5).color(palette.muted));
                 ui.label(
                     RichText::new(format!("{VERSION} · {COMMIT}"))
@@ -2902,6 +3051,17 @@ pub fn run(opaque: bool) -> eframe::Result {
 }
 
 // ---------------------------------------------------------------- controlli
+
+/// Campo della chiave di riserva: una riga sola, mascherata. Accetta quello
+/// che si scrive e quello che si incolla con Ctrl+V.
+fn fallback_key_field(ui: &mut egui::Ui, key: &mut String) -> egui::Response {
+    ui.add_sized(
+        [240.0, 24.0],
+        egui::TextEdit::singleline(key)
+            .password(true)
+            .hint_text("sk-or-v1-…"),
+    )
+}
 
 /// Pulsante rotondo dei controlli musicali; `true` se è stato premuto.
 fn control(ui: &mut egui::Ui, icon: &str, primary: bool, palette: &Palette) -> bool {
@@ -3341,6 +3501,78 @@ mod tests {
         let palette = Palette::from_config(&json!({ "theme": { "accent": "#0a0a0a" } }));
         assert!((luminance(palette.accent) - luminance(palette.panel)).abs() > 0.2);
         assert!((luminance(palette.accent) - luminance(palette.on_accent)).abs() > 0.3);
+    }
+
+    /// La chiave di riserva si scrive e si incolla nel suo campo. Se il campo
+    /// non prende il testo (spento, in sola lettura, coperto) il test fallisce.
+    #[test]
+    fn the_fallback_key_field_takes_typing_and_paste() {
+        let ctx = egui::Context::default();
+        let mut key = String::new();
+        let frame = |ctx: &egui::Context,
+                     key: &mut String,
+                     events: Vec<egui::Event>|
+         -> egui::Pos2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(600.0, 200.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut center = egui::Pos2::ZERO;
+            let mut output = ctx.run_ui(input, |ui| {
+                center = fallback_key_field(ui, key).rect.center();
+            });
+            // Senza una finestra vera le texture si buttano via: si dice a egui
+            // che sono state gestite, altrimenti protesta.
+            output.textures_delta.clear();
+            center
+        };
+        let center = frame(&ctx, &mut key, Vec::new());
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(
+            &ctx,
+            &mut key,
+            vec![egui::Event::PointerMoved(center), press(true), press(false)],
+        );
+        frame(
+            &ctx,
+            &mut key,
+            vec![egui::Event::Text("abc".to_owned())],
+        );
+        assert_eq!(key, "abc", "il campo non prende quello che si scrive");
+        frame(
+            &ctx,
+            &mut key,
+            vec![egui::Event::Paste("sk-or-v1-test".to_owned())],
+        );
+        assert_eq!(
+            key, "abcsk-or-v1-test",
+            "il campo non prende quello che si incolla"
+        );
+    }
+
+    /// La finestra usa gli appunti di Windows (feature `clipboard` di eframe):
+    /// senza quella, Ctrl+V non incolla niente in nessun campo, chiave compresa.
+    #[test]
+    fn eframe_enables_the_system_clipboard() {
+        let manifest = include_str!("../Cargo.toml");
+        let eframe = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("eframe ="))
+            .unwrap_or("");
+        assert!(
+            eframe.contains("\"clipboard\""),
+            "eframe deve avere la feature clipboard per incollare la chiave"
+        );
     }
 }
 
