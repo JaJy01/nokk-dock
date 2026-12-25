@@ -112,9 +112,68 @@ pub fn write_config(path: &Path, root: &Value) -> bool {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn hotkey_from_file(path: &Path) -> String {
-    LauncherConfig::from_root(&read_config(path)).hotkey
+/// Testo di `launcher.hotkey` come scritto in `dock.json`, senza sostituzioni.
+/// Se manca o è vuoto vale il default. Serve alla registrazione: una
+/// combinazione non valida resta nel testo, così le Impostazioni possono
+/// dire perché la scorciatoia non è attiva.
+pub fn configured_hotkey(root: &Value) -> String {
+    root.get(SECTION)
+        .and_then(|value| value.get("hotkey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_HOTKEY)
+        .to_owned()
+}
+
+/// Testo della scorciatoia e coppia (modificatori, tasto) da registrare.
+/// `None` nella coppia quando la combinazione non è valida.
+pub fn hotkey_for_registration(path: &Path) -> (String, Option<(u32, u32)>) {
+    let hotkey = configured_hotkey(&read_config(path));
+    let parsed = parse_hotkey(&hotkey);
+    (hotkey, parsed)
+}
+
+/// Stato della scorciatoia globale del launcher, mostrato nelle Impostazioni.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HotkeyStatus {
+    /// Il thread della scorciatoia non ha ancora provato a registrarla.
+    Pending,
+    /// Registrata e funzionante, con il testo della combinazione.
+    Active(String),
+    /// Testo di `launcher.hotkey` rifiutato da `parse_hotkey`.
+    Invalid(String),
+    /// Windows non l'ha registrata perché la usa un altro programma.
+    InUse(String),
+    /// Windows non l'ha registrata per un altro errore (codice di sistema).
+    Failed(String, u32),
+    /// Fuori da Windows la scorciatoia globale non esiste.
+    Unsupported,
+}
+
+impl HotkeyStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Pending => "Scorciatoia: in attesa di registrazione…".to_owned(),
+            Self::Active(combo) => format!("Scorciatoia attiva: {combo}"),
+            Self::Invalid(combo) => format!(
+                "Scorciatoia non attiva: «{combo}» non è una combinazione valida. Sceglila di nuovo con «Rileva scorciatoia»."
+            ),
+            Self::InUse(combo) => format!(
+                "Scorciatoia non attiva: «{combo}» è già in uso da un altro programma. Scegli un'altra combinazione."
+            ),
+            Self::Failed(combo, code) => format!(
+                "Scorciatoia non attiva: Windows non ha accettato «{combo}» (codice errore {code}). Scegli un'altra combinazione."
+            ),
+            Self::Unsupported => {
+                "Scorciatoia non attiva: la scorciatoia globale funziona solo su Windows.".to_owned()
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- scorciatoia
@@ -4143,6 +4202,57 @@ mod tests {
         std::fs::write(&path, "non json").unwrap();
         assert_eq!(read_config(&path), json!({}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_file_reads_default_valid_and_invalid_values() {
+        let dir = temp_dir("hotkey");
+        let path = dir.join("dock.json");
+        // File assente: default, valido per parse_hotkey.
+        assert_eq!(DEFAULT_HOTKEY, "Ctrl+Alt+Space");
+        let (text, parsed) = hotkey_for_registration(&path);
+        assert_eq!(text, DEFAULT_HOTKEY);
+        assert_eq!(parsed, parse_hotkey(DEFAULT_HOTKEY));
+        assert_eq!(parsed, Some((MOD_CONTROL | MOD_ALT, 0x20)));
+        // Combinazione valida nel file.
+        assert!(write_config(
+            &path,
+            &json!({"launcher": {"hotkey": "Ctrl+Shift+Q"}})
+        ));
+        let (text, parsed) = hotkey_for_registration(&path);
+        assert_eq!(text, "Ctrl+Shift+Q");
+        assert_eq!(parsed, Some((MOD_CONTROL | MOD_SHIFT, b'Q' as u32)));
+        // Combinazione non valida: il testo resta per l'avviso, parsed è None.
+        write_config(&path, &json!({"launcher": {"hotkey": "Banana"}}));
+        let (text, parsed) = hotkey_for_registration(&path);
+        assert_eq!(text, "Banana");
+        assert_eq!(parsed, None);
+        // Vuota o mancante: default.
+        write_config(&path, &json!({"launcher": {"hotkey": "  "}}));
+        assert_eq!(configured_hotkey(&read_config(&path)), DEFAULT_HOTKEY);
+        assert_eq!(configured_hotkey(&json!({})), DEFAULT_HOTKEY);
+        assert_eq!(
+            configured_hotkey(&json!({"launcher": {"hotkey": " Alt+F5 "}})),
+            "Alt+F5"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_status_messages_explain_active_and_problems() {
+        let active = HotkeyStatus::Active("Ctrl+Alt+Space".to_owned());
+        assert!(active.is_active());
+        assert!(active.message().contains("Scorciatoia attiva: Ctrl+Alt+Space"));
+        let in_use = HotkeyStatus::InUse("Ctrl+Alt+Space".to_owned());
+        assert!(!in_use.is_active());
+        assert!(in_use.message().contains("già in uso"));
+        let invalid = HotkeyStatus::Invalid("Banana".to_owned());
+        assert!(invalid.message().contains("non è una combinazione valida"));
+        let failed = HotkeyStatus::Failed("Ctrl+Alt+Space".to_owned(), 5);
+        assert!(failed.message().contains("codice errore 5"));
+        assert!(!HotkeyStatus::Pending.is_active());
+        assert!(!HotkeyStatus::Unsupported.is_active());
+        assert!(HotkeyStatus::Unsupported.message().contains("solo su Windows"));
     }
 
     #[test]

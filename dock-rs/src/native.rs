@@ -33,6 +33,7 @@ mod sys {
     pub const RGN_OR: i32 = 2;
     pub const WM_HOTKEY: u32 = 0x0312;
     pub const PM_REMOVE: u32 = 0x0001;
+    pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
     pub const MOD_ALT: u32 = 0x0001;
     pub const MOD_CONTROL: u32 = 0x0002;
     pub const MOD_NOREPEAT: u32 = 0x4000;
@@ -186,6 +187,7 @@ mod sys {
         pub fn GlobalSize(mem: *mut c_void) -> usize;
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+        pub fn GetLastError() -> u32;
     }
 
     #[link(name = "dwmapi")]
@@ -583,51 +585,108 @@ unsafe extern "system" fn window_proc(
 static HOTKEY_RELOAD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Identificativo della scorciatoia del launcher (uno solo, registrato una
+/// volta sola).
+#[cfg(windows)]
+const HOTKEY_ID: i32 = 1;
+
 /// Chiede al thread della scorciatoia di registrare di nuovo i tasti.
 pub fn reload_hotkey() {
     HOTKEY_RELOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stato dell'ultima registrazione, letto dalle Impostazioni.
+#[cfg(windows)]
+static HOTKEY_STATUS: std::sync::Mutex<crate::launcher::HotkeyStatus> =
+    std::sync::Mutex::new(crate::launcher::HotkeyStatus::Pending);
+
+#[cfg(windows)]
+fn set_hotkey_status(status: crate::launcher::HotkeyStatus) {
+    *HOTKEY_STATUS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = status;
+}
+
+/// Stato della scorciatoia globale del launcher, per le Impostazioni.
+#[cfg(windows)]
+pub fn hotkey_status() -> crate::launcher::HotkeyStatus {
+    HOTKEY_STATUS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+#[cfg(not(windows))]
+pub fn hotkey_status() -> crate::launcher::HotkeyStatus {
+    crate::launcher::HotkeyStatus::Unsupported
+}
+
+/// Apre il launcher, o lo chiude se è già aperto, come fa la scorciatoia.
+/// Serve anche al pulsante «Prova scorciatoia» nelle Impostazioni.
+pub fn launch_launcher_toggle() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut command = std::process::Command::new(exe);
+    command.arg("--launcher").arg("--toggle");
+    // Niente finestra di console che lampeggia.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn().is_ok()
 }
 
 /// Scorciatoia globale (launcher.hotkey, Ctrl+Alt+Spazio di base): apre il
 /// launcher se è chiuso e lo chiude se è già aperto.
 #[cfg(windows)]
 pub fn spawn_launcher_hotkey() {
+    use crate::launcher::HotkeyStatus;
     std::thread::spawn(|| unsafe {
         let mut registered = false;
+        // All'avvio si registra subito; poi solo quando le Impostazioni lo
+        // chiedono con `reload_hotkey`.
+        let mut need_register = true;
         loop {
-            if registered || HOTKEY_RELOAD.swap(false, Ordering::Relaxed) {
+            if HOTKEY_RELOAD.swap(false, Ordering::Relaxed) {
+                need_register = true;
+            }
+            if need_register {
+                need_register = false;
                 if registered {
-                    sys::UnregisterHotKey(std::ptr::null_mut(), 1);
+                    sys::UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
                     registered = false;
                 }
                 let path = crate::api::config_path();
-                let hotkey = crate::launcher::hotkey_from_file(&path);
-                if let Some((mods, vk)) = crate::launcher::parse_hotkey(&hotkey) {
-                    if sys::RegisterHotKey(
-                        std::ptr::null_mut(),
-                        1,
-                        mods | sys::MOD_NOREPEAT,
-                        vk,
-                    ) != 0
-                    {
-                        registered = true;
+                let (hotkey, parsed) = crate::launcher::hotkey_for_registration(&path);
+                match parsed {
+                    None => set_hotkey_status(HotkeyStatus::Invalid(hotkey)),
+                    Some((mods, vk)) => {
+                        if sys::RegisterHotKey(
+                            std::ptr::null_mut(),
+                            HOTKEY_ID,
+                            mods | sys::MOD_NOREPEAT,
+                            vk,
+                        ) != 0
+                        {
+                            registered = true;
+                            set_hotkey_status(HotkeyStatus::Active(hotkey));
+                        } else {
+                            let code = sys::GetLastError();
+                            if code == sys::ERROR_HOTKEY_ALREADY_REGISTERED {
+                                set_hotkey_status(HotkeyStatus::InUse(hotkey));
+                            } else {
+                                set_hotkey_status(HotkeyStatus::Failed(hotkey, code));
+                            }
+                        }
                     }
                 }
             }
             let mut message: sys::Msg = std::mem::zeroed();
             while sys::PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, sys::PM_REMOVE) > 0 {
-                if message.message != sys::WM_HOTKEY {
-                    continue;
-                }
-                if let Ok(exe) = std::env::current_exe() {
-                    let mut command = std::process::Command::new(exe);
-                    command.arg("--launcher").arg("--toggle");
-                    // Niente finestra di console che lampeggia.
-                    {
-                        use std::os::windows::process::CommandExt;
-                        command.creation_flags(0x0800_0000);
-                    }
-                    let _ = command.spawn();
+                if message.message == sys::WM_HOTKEY && message.wparam == HOTKEY_ID as usize {
+                    launch_launcher_toggle();
                 }
             }
             let _ = sys::GetMessageW;

@@ -2335,6 +2335,29 @@ impl Dock {
                         self.notice = Some(format!("Scorciatoia del launcher: {combo}"));
                     }
                 }
+                // Stato vero della scorciatoia globale: attiva oppure spenta,
+                // con il motivo (già in uso, combinazione non valida, ecc.).
+                let hotkey_status = crate::native::hotkey_status();
+                ui.horizontal(|ui| {
+                    let color = if hotkey_status.is_active() {
+                        palette.accent
+                    } else {
+                        palette.text
+                    };
+                    ui.label(
+                        RichText::new(hotkey_status.message())
+                            .size(9.5)
+                            .color(color),
+                    );
+                    if chip(ui, "Prova scorciatoia", false, &palette) {
+                        crate::native::reload_hotkey();
+                        self.notice = Some(if crate::native::launch_launcher_toggle() {
+                            "Prova la scorciatoia: il launcher dovrebbe aprirsi (o chiudersi se è già aperto).".to_owned()
+                        } else {
+                            "Non riesco ad avviare il launcher.".to_owned()
+                        });
+                    }
+                });
                 self.size_slider(
                     ui,
                     "larghezza finestra",

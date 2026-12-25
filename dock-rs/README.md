@@ -226,8 +226,10 @@ fotogramma era la causa degli scatti su Windows.
   fotogramma faceva scattare le animazioni.
 - La scorciatoia globale del **launcher** (di base **Ctrl+Alt+Spazio**,
   modificabile in Impostazioni → Launcher) apre e chiude il launcher da
-  qualunque programma; se un altro programma la occupa il dock continua senza.
-  La tray continua ad aprire «Chiedi a NOKK».
+  qualunque programma. Impostazioni → Launcher mostra se è attiva o no e il
+  motivo (combinazione non valida, già usata da un altro programma, ecc.) e ha
+  il pulsante «Prova scorciatoia». Se un altro programma la occupa il dock
+  continua senza. La tray continua ad aprire «Chiedi a NOKK».
 
 L'**ingranaggio** in fondo al rail apre le impostazioni (sotto).
 
@@ -412,7 +414,7 @@ subito e finisce in `dock.json`.
 | Voce | `voice.sensitivity` (levetta 1–10, 5 = normale) e `voice.mic` (microfono scelto, vuoto = predefinito del sistema); si salvano e si applicano subito a wake word e parlato. «Prova wake word» ascolta «hey nokk» (accetta anche il suono «nock»), mostra il livello del suono e l'esito; «Controlla livello» mostra se il microfono scelto riceve suono. Se il microfono salvato non c'è più si torna al predefinito senza errori |
 | Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
 | Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vive nella dock e funziona senza server NOKK: screenshot e OCR, mouse, tastiera, app, finestre e WhatsApp. Insieme ci sono il pulsante «Ferma» (arresto immediato) e l'elenco delle ultime azioni (`desktop-log.json`); vale subito, anche a finestra «Chiedi a NOKK» già aperta |
-| Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`, `files.folders` (cartelle per «file recenti» e «file <nome>», separate da «;» nel campo, vuoto = Documenti, Download, Scrivania); sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
+| Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»; sotto ci sono lo stato della scorciatoia e «Prova scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`, `files.folders` (cartelle per «file recenti» e «file <nome>», separate da «;» nel campo, vuoto = Documenti, Download, Scrivania); sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
 | Estensioni | `extensions.disabled` (id delle estensioni disabilitate) e `extensions.timeout` (secondi massimi, 3–120); «Apri cartella», «Ricarica», «Apri README», elenco con abilita/disabilita, «Rimuovi» (chiede conferma) e stato di errore visibile |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
@@ -671,9 +673,11 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
   virgolette («hash file \"C:\\Documenti\\la mia relazione.pdf\"»).
 - **Una notifica o un'apertura non parte**: `powershell` deve essere nel PATH
   (su Windows c'è sempre); su Linux serve `notify-send` per gli avvisi.
-- **Il launcher non si apre**: la scorciatoia globale si cambia in Impostazioni
-  → Launcher (deve avere Ctrl, Alt o Shift più un tasto) e non deve essere già
-  usata da un altro programma.
+- **Il launcher non si apre**: in Impostazioni → Launcher si legge lo stato
+  della scorciatoia (attiva, oppure non attiva con il motivo: combinazione non
+  valida, già in uso da un altro programma, errore di Windows). La scorciatoia
+  si cambia con «Rileva scorciatoia» (deve avere Ctrl, Alt o Shift più un tasto)
+  e «Prova scorciatoia» apre e chiude il launcher come farebbe la scorciatoia.
 - **Altri problemi di launcher o estensioni**: `extensions-cache.json` e
   `launcher-apps.json` accanto a `dock.json` si possono cancellare a dock
   chiusa (si rigenerano); per le estensioni vedi `extensions/README.md`.
@@ -711,7 +715,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centottantasei test coprono la parte senza interfaccia: comandi in più
+Centottantotto test coprono la parte senza interfaccia: comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti e a
 blocchi, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
