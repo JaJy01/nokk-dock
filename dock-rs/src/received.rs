@@ -495,7 +495,10 @@ fn local_file(item: &ReceivedItem, base: &Path) -> Option<PathBuf> {
         candidates.push(if path.is_absolute() {
             path
         } else {
-            base.join(path)
+            // Unisce i pezzi uno alla volta: anche se `path` usa «/», il
+            // risultato usa il separatore di questo sistema.
+            path.components()
+                .fold(base.to_path_buf(), |joined, part| joined.join(part))
         });
     }
     let name = item.file_name.trim();
