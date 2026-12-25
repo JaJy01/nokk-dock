@@ -417,6 +417,20 @@ esempi in `extensions/`: `recent-downloads` (file scaricati di recente),
 `web-info` (Wikipedia, servizio web pubblico) e `quick-links` (elenco
 navigabile con cartelle, siti, copia testo e comando successivo).
 
+### Store delle estensioni
+
+Nel launcher, **Store estensioni** (anche `store estensioni` o `store`) legge
+l'elenco da `https://raw.githubusercontent.com/JaJy01/nokk-extensions/main/index.json`
+(l'indirizzo si cambia con `extensions.store_index_url` in `dock.json`) e mostra
+le estensioni disponibili con titolo, descrizione, versione e stato
+(«Installata» o «Non installata»). Invio su una voce la scarica in
+`%APPDATA%\NOKK\extensions\<nome>\`; se è già installata chiede conferma prima
+di sostituirla. **Ricarica elenco** rilegge l'elenco, e l'elenco viene ricaricato
+da solo dopo un'installazione. Nomi, percorsi, numero e dimensione dei file
+vengono controllati prima di scrivere qualsiasi cosa; lo scaricamento gira in un
+thread a parte, così la finestra resta reattiva. Senza rete l'elenco mostra
+«Store non raggiungibile» con il motivo.
+
 ## Impostazioni
 
 L'ingranaggio in fondo al rail apre il pannello delle impostazioni: è un po'
@@ -433,7 +447,7 @@ subito e finisce in `dock.json`.
 | Ascolto | `voice.enabled`: interruttore dell'ascolto della wake word (acceso se manca). Spento, «hey nokk» non apre il pannello e il microfono si libera; riacceso, riparte subito. Il segno del microfono nella barra e nell'intestazione del pannello indica che l'ascolto è attivo; a schermo intero resta solo un piccolo segno in alto a destra |
 | Controllo del desktop | `nokk.desktop`: `off` (spento, predefinito), `ask` (chiede conferma nel pannello «Chiedi a NOKK» prima di ogni azione) o `on` (acceso). Vive nella dock e funziona senza server NOKK: screenshot e OCR, mouse, tastiera, app, finestre e WhatsApp. Insieme ci sono il pulsante «Ferma» (arresto immediato) e l'elenco delle ultime azioni (`desktop-log.json`); vale subito, anche a finestra «Chiedi a NOKK» già aperta |
 | Launcher | `launcher.hotkey` (si rileva premendo i tasti, come per «Rileva scorciatoia»; sotto ci sono lo stato della scorciatoia e «Prova scorciatoia»), `launcher.width` (larghezza della finestra, 520–980), `launcher.animate` e `launcher.transparent`, `files.folders` (cartelle per «file recenti» e «file <nome>», separate da «;» nel campo, vuoto = Documenti, Download, Scrivania); sotto c'è la spiegazione di Tab (azioni) ed Esc (chiude prima le azioni, poi il launcher) |
-| Estensioni | `extensions.disabled` (id delle estensioni disabilitate) e `extensions.timeout` (secondi massimi, 3–120); «Apri cartella», «Ricarica», «Apri README», elenco con abilita/disabilita, «Rimuovi» (chiede conferma) e stato di errore visibile |
+| Estensioni | `extensions.disabled` (id delle estensioni disabilitate), `extensions.timeout` (secondi massimi, 3–120) e `extensions.store_index_url` (indirizzo dell'elenco dello store); «Apri cartella», «Ricarica», «Apri README», elenco con abilita/disabilita, «Rimuovi» (chiede conferma) e stato di errore visibile |
 | Forma | `layout.notch`: pillola staccata o notch attaccato al bordo superiore; sotto, lo slider `layout.top_gap`, la spaziatura dal bordo dello schermo (solo pillola) |
 | Posizione | `layout.anchor`: sinistra, centro o destra |
 | Dimensioni | `theme.radius` e `layout.*`: angoli, larghezza e altezza della pillola e del pannello, margine trasparente |
@@ -741,6 +755,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/extensions.rs` | estensioni: manifest `extension.json`, scoperta e cache, esecuzione con ambiente dedicato e timeout, protocollo di output |
 | `src/tools.rs` | comandi in più: timer e sveglie, conversioni di unità, hash MD5/SHA-1/SHA-256, UUID, password, JSON, date e timestamp, processi, file, appunti, aiuto |
 | `extensions/` | README delle estensioni e tre esempi pronti (`recent-downloads`, `web-info`, `quick-links`) |
+| `src/extension_store.rs` | store delle estensioni: legge `index.json` da GitHub, valida nomi, percorsi e file, scarica nella cartella delle estensioni e prepara le voci del launcher |
 | `src/data.rs` | snapshot periodico: musica, meteo, appunti, batteria, formati italiani |
 | `src/ask.rs` | finestra egui: barra della domanda, allegati, cattura, conversazione, footer |
 | `src/capture.rs` | cattura dello schermo con gli strumenti di sistema e riduzione dello scatto |
@@ -759,7 +774,9 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Duecentotto test coprono la parte senza interfaccia: ricevuti (parsing di
+Duecentodiciassette test coprono la parte senza interfaccia: store delle
+estensioni (voci, download controllati, installazione e sostituzione con
+conferma, «Ricarica elenco», errori), ricevuti (parsing di
 `ricevuti.json` con tutti i tipi, file assente o rotto, percorso configurabile,
 voci nuove contro vecchie anche dopo un riavvio, visti e «Segna come letti»,
 azioni per file, link e note, testo delle notifiche), novità (confronto

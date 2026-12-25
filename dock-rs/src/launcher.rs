@@ -1319,6 +1319,8 @@ pub enum CmdAction {
     HashFile { path: String, algorithm: tools::HashAlg },
     ListProcesses { filter: Option<String>, kill: bool },
     KillProcess { pid: u32, name: String },
+    StoreList,
+    StoreInstall { name: String },
     RecentFiles,
     SearchFiles { name: String },
     Help,
@@ -1726,6 +1728,20 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             "condivisi",
         ]),
         action: CmdAction::ReceivedList,
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "store-estensioni".to_owned(),
+        title: "Store estensioni".to_owned(),
+        subtitle: "Scarica e installa nuove estensioni dal negozio NOKK".to_owned(),
+        icon: "ST".to_owned(),
+        category: "Estensioni".to_owned(),
+        keywords: words(&["store", "estensioni", "estensione", "negozio", "scarica", "installa", "plugin"]),
+        action: CmdAction::StoreList,
         secondary: Vec::new(),
         copy: None,
         folder: None,
@@ -2343,6 +2359,11 @@ pub fn extension_items_to_results(extension_id: &str, items: &[ExtensionItem]) -
                     },
                     Some(format!("{name} (PID {pid})")),
                 ),
+                ExtensionItemAction::StoreInstall { name } => (
+                    CmdAction::StoreInstall { name: name.clone() },
+                    None,
+                ),
+                ExtensionItemAction::StoreReload => (CmdAction::StoreList, None),
                 ExtensionItemAction::None => (
                     CmdAction::CopyText {
                         text: item.title.clone(),
@@ -2415,12 +2436,13 @@ pub enum ExecOutcome {
     Stay(String),
     /// Serve una seconda conferma prima di eseguire.
     Confirm(String),
-    /// Elenco navigabile stampato da un'estensione.
+    /// Elenco navigabile stampato da un'estensione o dallo store.
     List {
         title: String,
         extension_id: String,
         command: String,
         items: Vec<ExtensionItem>,
+        notice: Option<String>,
     },
 }
 
@@ -2758,6 +2780,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 extension_id: extension_id.clone(),
                 command: command.clone(),
                 items: vec![extension_error_item(&message)],
+                notice: None,
             };
             let Some(extension) = extensions
                 .into_iter()
@@ -2816,6 +2839,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 extension_id: extension_id.clone(),
                 command: command.clone(),
                 items,
+                notice: None,
             }
         }
         CmdAction::SetReminder { spec } => {
@@ -2887,6 +2911,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 extension_id: "nokk".to_owned(),
                 command: "processi".to_owned(),
                 items,
+                notice: None,
             }
         }
         CmdAction::KillProcess { pid, name } => {
@@ -2923,6 +2948,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 extension_id: "nokk".to_owned(),
                 command: "file-recenti".to_owned(),
                 items,
+                notice: None,
             }
         }
         CmdAction::SearchFiles { name } => {
@@ -2947,6 +2973,60 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
                 extension_id: "nokk".to_owned(),
                 command: "file-cerca".to_owned(),
                 items,
+                notice: None,
+            }
+        }
+        CmdAction::StoreList => {
+            let root = read_config(config_path);
+            let url = crate::extension_store::store_index_url(&root);
+            let dir = extensions::extensions_dir(config_path);
+            let items = match crate::extension_store::fetch_index(&url) {
+                Ok(entries) => crate::extension_store::store_items(
+                    &entries,
+                    &crate::extension_store::installed_names(&dir),
+                ),
+                Err(error) => crate::extension_store::error_items(&error),
+            };
+            ExecOutcome::List {
+                title: "Store estensioni".to_owned(),
+                extension_id: "nokk".to_owned(),
+                command: "store".to_owned(),
+                items,
+                notice: None,
+            }
+        }
+        CmdAction::StoreInstall { name } => {
+            let root = read_config(config_path);
+            let url = crate::extension_store::store_index_url(&root);
+            let dir = extensions::extensions_dir(config_path);
+            let entries = match crate::extension_store::fetch_index(&url) {
+                Ok(entries) => entries,
+                Err(error) => return ExecOutcome::Stay(error),
+            };
+            let Some(entry) = entries.iter().find(|entry| entry.name == *name) else {
+                return ExecOutcome::Stay(format!("Estensione «{name}» non trovata nello store."));
+            };
+            let installed = crate::extension_store::installed_names(&dir);
+            let overwrite = installed.contains(&entry.name);
+            if overwrite && !confirmed {
+                return ExecOutcome::Confirm(format!(
+                    "L'estensione «{}» è già installata. Premi di nuovo Invio per sostituirla, Esc per annullare.",
+                    entry.title
+                ));
+            }
+            match crate::extension_store::install_entry(&url, entry, &dir, overwrite) {
+                Ok(_) => {
+                    let installed = crate::extension_store::installed_names(&dir);
+                    let items = crate::extension_store::store_items(&entries, &installed);
+                    ExecOutcome::List {
+                        title: "Store estensioni".to_owned(),
+                        extension_id: "nokk".to_owned(),
+                        command: "store".to_owned(),
+                        items,
+                        notice: Some(format!("Installata: {}", entry.title)),
+                    }
+                }
+                Err(error) => ExecOutcome::Stay(format!("Installazione non riuscita: {error}")),
             }
         }
         CmdAction::Help => ExecOutcome::List {
@@ -2954,6 +3034,7 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
             extension_id: "nokk".to_owned(),
             command: "aiuto".to_owned(),
             items: tools::help_items(),
+            notice: None,
         },
         CmdAction::NewsRefresh => ExecOutcome::Stay(
             "Apri «Novità» e premi «Aggiorna» per rileggere GitHub.".to_owned(),
@@ -3459,16 +3540,22 @@ impl LauncherApp {
                 extension_id,
                 command,
                 items,
+                notice,
             } => {
                 if let Some(id) = item_id {
                     self.remember_id(id);
                 }
-                self.ext_stack.push(ExtensionStackEntry {
-                    view: self.ext_view.clone(),
-                    query: self.query.clone(),
-                    results: self.results.clone(),
-                    selected: self.selected,
+                let same_view = self.ext_view.as_ref().is_some_and(|view| {
+                    view.extension_id == extension_id && view.command == command
                 });
+                if !same_view {
+                    self.ext_stack.push(ExtensionStackEntry {
+                        view: self.ext_view.clone(),
+                        query: self.query.clone(),
+                        results: self.results.clone(),
+                        selected: self.selected,
+                    });
+                }
                 self.ext_view = Some(ExtensionView {
                     title,
                     extension_id: extension_id.clone(),
@@ -3480,7 +3567,7 @@ impl LauncherApp {
                 self.panel_selected = 0;
                 self.actions.clear();
                 self.pending_confirm = None;
-                self.notice = None;
+                self.notice = notice;
                 self.notice_warn = false;
                 self.scroll_to_selected = true;
             }
@@ -3542,6 +3629,25 @@ impl LauncherApp {
             });
             self.pending_rx = Some((rx, item_id.map(str::to_owned)));
             self.notice = Some("Eseguo il comando dell'estensione…".to_owned());
+            self.notice_warn = false;
+            ctx.request_repaint();
+            return;
+        }
+        if matches!(action, CmdAction::StoreList | CmdAction::StoreInstall { .. }) {
+            let store = matches!(action, CmdAction::StoreList);
+            let action = action.clone();
+            let config_path = self.config_path.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let outcome = execute_action(&action, confirmed, &config_path);
+                let _ = tx.send(outcome);
+            });
+            self.pending_rx = Some((rx, item_id.map(str::to_owned)));
+            self.notice = Some(if store {
+                "Carico lo store delle estensioni…".to_owned()
+            } else {
+                "Scarico l'estensione…".to_owned()
+            });
             self.notice_warn = false;
             ctx.request_repaint();
             return;
@@ -5150,5 +5256,60 @@ mod tests {
             open_url_command("C:\\R&D\\file.txt", Platform::Mac),
             vec!["open", "C:\\R&D\\file.txt"]
         );
+    }
+
+    #[test]
+    fn store_extension_command_is_in_the_launcher() {
+        let results = build_results("store estensioni", &json!({}), &[], None);
+        let item = results
+            .iter()
+            .find(|item| item.id == "store-estensioni")
+            .expect("voce Store estensioni");
+        assert!(matches!(item.action, CmdAction::StoreList));
+        assert_eq!(item.category, "Estensioni");
+    }
+
+    #[test]
+    fn store_items_map_to_install_and_reload_actions() {
+        let items = vec![
+            ExtensionItem {
+                title: "Ricarica elenco".to_owned(),
+                subtitle: String::new(),
+                icon: "RL".to_owned(),
+                action: ExtensionItemAction::StoreReload,
+            },
+            ExtensionItem {
+                title: "Timer".to_owned(),
+                subtitle: "Avvia un timer · v1.0.0 · Non installata".to_owned(),
+                icon: "EX".to_owned(),
+                action: ExtensionItemAction::StoreInstall {
+                    name: "timer".to_owned(),
+                },
+            },
+        ];
+        let results = extension_items_to_results("nokk", &items);
+        assert!(matches!(results[0].action, CmdAction::StoreList));
+        assert!(matches!(&results[1].action, CmdAction::StoreInstall { name } if name == "timer"));
+        assert_eq!(results[1].title, "Timer");
+    }
+
+    #[test]
+    fn store_with_a_bad_url_shows_an_error_list() {
+        let dir = temp_dir("store-url");
+        let config = dir.join("dock.json");
+        std::fs::write(
+            &config,
+            json!({"extensions": {"store_index_url": "ftp://example.com/index.json"}}).to_string(),
+        )
+        .unwrap();
+        let outcome = execute_action(&CmdAction::StoreList, false, &config);
+        let ExecOutcome::List { title, items, .. } = outcome else {
+            panic!("attesa lista dello store");
+        };
+        assert_eq!(title, "Store estensioni");
+        assert_eq!(items[0].title, "Ricarica elenco");
+        assert_eq!(items[1].title, "Store non raggiungibile");
+        assert!(items[1].subtitle.contains("Indirizzo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

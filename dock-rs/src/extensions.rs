@@ -853,6 +853,10 @@ pub enum ExtensionItemAction {
     Copy { text: String },
     /// Termina un processo (usato dagli elenchi interni del launcher).
     KillProcess { pid: u32, name: String },
+    /// Installa un'estensione dallo store del launcher.
+    StoreInstall { name: String },
+    /// Ricarica l'elenco dello store.
+    StoreReload,
     None,
 }
 

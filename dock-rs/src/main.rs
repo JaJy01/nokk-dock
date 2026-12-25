@@ -20,6 +20,7 @@ mod desktop;
 mod dock;
 mod fallback;
 mod extensions;
+mod extension_store;
 mod tools;
 mod launcher;
 mod native;
