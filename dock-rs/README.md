@@ -244,6 +244,7 @@ Schede (l'ordine segue `widgets` in `dock.json`):
 | Appunti | anteprima del testo negli appunti (con `xclip`/`wl-paste`), lunghezza, righe |
 | NOKK | riepilogo della configurazione API, «Apri la finestra» e «Cattura schermo» (lancia `dock-rs --ask-window --capture`) |
 | Novità | release e ultimi commit di `MrFranz2010/nokk-dock` letti da GitHub, con data, testo breve e link; in cima c'è lo stato rispetto alla versione in esecuzione («Nuova versione disponibile: vX.Y.Z (hai vA.B.C)», «Sei aggiornato») e il pulsante **Aggiorna**. Un pallino sulla scheda segnala una versione nuova. La cache vale 30 minuti e senza rete resta l'ultima lista salvata |
+| Ricevuti | note, link e file mandati dagli altri utenti NOKK con il bot Telegram (`ricevuti.json`): mittente, data e tipo. Clic su una voce: i file si aprono con il programma predefinito (se sono salvati su questo PC), i link nel browser, le note si copiano. In cima ci sono **Segna come letti** (riscrive `ricevuti-visti.json`) e **Aggiorna**. Una voce nuova fa comparire un avviso nella dock (clic per aprire questa scheda) e un avviso di sistema; un pallino sulla scheda segnala le voci non ancora segnate come lette |
 
 Le icone (nota, sole, luna, nuvola, pioggia, neve, lampo, nebbia, batteria,
 appunti, NOKK) sono disegnate con le forme di `egui`: niente file, niente font
@@ -304,6 +305,12 @@ Comandi del primo giro:
   prende un pallino quando c'è una versione nuova. Il token è facoltativo
   (`github.token` in `dock.json`, oppure la variabile `GITHUB_TOKEN`): senza
   token le chiamate sono pubbliche.
+- **Ricevuti**: «Ricevuti» apre l'elenco di note, link e file mandati dagli
+  altri utenti NOKK con il bot Telegram. In cima c'è «Segna come letti»; le
+  voci sono dalla più recente, con tipo, mittente e data. Invio su una voce
+  apre il file con il programma predefinito (se è salvato su questo PC), apre
+  il link nel browser o copia il testo. La voce del launcher prende un pallino
+  quando ci sono voci non ancora viste.
 - **Estensioni**: i comandi delle estensioni installate compaiono nella sezione
   «Estensioni» (vedi sotto).
 
@@ -488,7 +495,8 @@ configurazione del dock.
     "api_key": "nokk_…",
     "mode": "",
     "timeout": 240,
-    "desktop": "off"
+    "desktop": "off",
+    "ricevuti_path": ""
   },
   "fallback": {
     "enabled": true,
@@ -533,7 +541,7 @@ configurazione del dock.
   "github": {
     "token": ""
   },
-  "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk", "news"]
+  "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk", "news", "received"]
 }
 ```
 
@@ -543,6 +551,7 @@ configurazione del dock.
 | `nokk.api_key` | vuoto | header `X-API-Key`; senza chiave la finestra lo dice e non invia |
 | `nokk.mode` | vuoto | modalità passata nel payload (`codice`, `studio`, `analista`) |
 | `nokk.timeout` | `240` | secondi massimi di attesa per l'intera richiesta (30–900) |
+| `nokk.ricevuti_path` | `ricevuti.json` accanto a `dock.json` | dove sta il file delle cose ricevute (modulo `telegram_transfer.py` del server NOKK: `ricevuti.json` accanto alla sua configurazione oppure `users/<nome>/ricevuti.json`). Può essere il percorso di un file o di una cartella (allora si usa `<cartella>/ricevuti.json`); un percorso relativo parte dalla cartella di `dock.json`, `~` vale la cartella utente. Se il file manca o è rotto non succede niente: nessuna notifica |
 | `nokk.desktop` | `off` | controllo del desktop nella dock, senza server NOKK: `off` (spento, nessuna azione), `ask` (chiede conferma prima di ogni azione nel pannello «Chiedi a NOKK») o `on` (acceso). Si cambia da Impostazioni → Controllo del desktop e vale subito. Le ultime 20 azioni finiscono in `desktop-log.json` accanto a `dock.json`; «Ferma» scrive `desktop-stop` e interrompe l'azione in corso |
 | `fallback.enabled` | `true` | usa NOKK di riserva quando il server NOKK non si raggiunge o non risponde in 8 secondi |
 | `fallback.api_key_protected` | vuoto | chiave OpenRouter per NOKK di riserva (header `Authorization: Bearer`), protetta con DPAPI di Windows (utente corrente, base64). Si salva da sola da Impostazioni → NOKK di riserva; senza chiave resta il percorso normale. Non compare mai fuori dal campo mascherato, né nei log né negli errori |
@@ -580,7 +589,7 @@ play) prende il colore — fra testo e sfondo — che contrasta di più.
 | `extensions.timeout` | `15` | secondi massimi di attesa per uno script di estensione (1–120); un manifest o un comando può indicare il suo `timeout` |
 | `files.folders` | vuoto | elenco di cartelle in cui cercare i file («file recenti», «file <nome>»); vuoto = Documenti, Download e Scrivania della cartella utente. Accetta `~/…` |
 | `github.token` | vuoto | token GitHub facoltativo per la sezione «Novità» (header `Authorization: Bearer`); vale anche la variabile d'ambiente `GITHUB_TOKEN`. Senza token le chiamate restano non autenticate e rispettano il limite pubblico di GitHub |
-| `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`, `news`; `settings` non è elencabile) |
+| `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`, `news`, `received`; `settings` non è elencabile) |
 
 Se il file manca o è corrotto si usano i default e la finestra mostra «Chiave API
 mancante» nel footer. La chiave non finisce mai nei log.
@@ -693,6 +702,18 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
   valida, già in uso da un altro programma, errore di Windows). La scorciatoia
   si cambia con «Rileva scorciatoia» (deve avere Ctrl, Alt o Shift più un tasto)
   e «Prova scorciatoia» apre e chiude il launcher come farebbe la scorciatoia.
+- **«Ricevuti» non mostra niente o non arriva la notifica**: la dock guarda la
+  data di modifica del file (di base `ricevuti.json` accanto a `dock.json`,
+  vedi `nokk.ricevuti_path`) ogni 5 secondi e lo legge solo quando cambia. Se
+  il file di NOKK è altrove, in `dock.json` metti il suo percorso o la sua
+  cartella (per esempio `"ricevuti_path": "C:/nokk"`). Una voce avvisa una
+  volta sola: la chiave resta in `ricevuti-visti.json` accanto a `dock.json`.
+  Per rivedere l'avviso di una voce cancella `ricevuti-visti.json` a dock
+  chiusa. Un file si apre con il programma predefinito solo se è salvato su
+  questo PC (`path` nella voce, oppure accanto a `ricevuti.json` o in
+  `ricevuti/`/`files/`); altrimenti il clic copia il nome del file. L'avviso
+  di sistema su Windows è un fumetto della tray; quello dentro la dock si apre
+  con un clic. Se cambi `nokk.ricevuti_path`, riapri la dock.
 - **«Novità» non si aggiorna o dice che GitHub non risponde**: la lista si
   legge da `novita-cache.json` accanto a `dock.json` e vale 30 minuti; «Aggiorna»
   forza una nuova richiesta. Senza rete resta l'ultima lista salvata. Se GitHub
@@ -729,6 +750,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/api.rs` | lettura di `dock.json`, client HTTP, polling dei job, traduzione errori |
 | `src/fallback.rs` | NOKK di riserva: client OpenRouter, solo modelli gratuiti (`:free` o `openrouter/free`), chiave protetta con DPAPI su Windows, limite di 30 richieste all'ora, prova chiave, errori senza la chiave |
 | `src/news.rs` | sezione «Novità»: release e commit di `MrFranz2010/nokk-dock` da GitHub, confronto versioni, cache di 30 minuti in `novita-cache.json`, token facoltativo |
+| `src/received.rs` | sezione «Ricevuti»: lettura di `ricevuti.json` (Telegram), voci nuove contro `ricevuti-visti.json`, controllo della data di modifica ogni 5 secondi, notifiche e azioni per file, link e note |
 | `build.rs` | scrive il commit git nel binario, per la versione nelle impostazioni |
 
 ## Test
@@ -737,7 +759,10 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centonovantotto test coprono la parte senza interfaccia: novità (confronto
+Duecentotto test coprono la parte senza interfaccia: ricevuti (parsing di
+`ricevuti.json` con tutti i tipi, file assente o rotto, percorso configurabile,
+voci nuove contro vecchie anche dopo un riavvio, visti e «Segna come letti»,
+azioni per file, link e note, testo delle notifiche), novità (confronto
 versioni, messaggi «Nuova versione disponibile» e «Sei aggiornato», parsing
 delle risposte di release e commit, cache di 30 minuti, token e richieste a
 GitHub contro un server locale), comandi in più

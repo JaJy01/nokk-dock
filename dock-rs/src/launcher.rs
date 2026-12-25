@@ -1324,6 +1324,10 @@ pub enum CmdAction {
     Help,
     /// Ricarica release e commit da GitHub nella sezione «Novità».
     NewsRefresh,
+    /// Apre l'elenco delle cose ricevute (note, link e file da Telegram).
+    ReceivedList,
+    /// Segna come lette tutte le voci ricevute.
+    ReceivedMarkRead,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1698,6 +1702,31 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
                 url: "https://github.com/MrFranz2010/nokk-dock".to_owned(),
             },
         }],
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "received".to_owned(),
+        title: "Ricevuti".to_owned(),
+        subtitle: "Note, link e file mandati dagli altri utenti NOKK con il bot Telegram".to_owned(),
+        icon: "IN".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&[
+            "ricevuti",
+            "ricevuto",
+            "telegram",
+            "note",
+            "nota",
+            "link",
+            "file",
+            "messaggi",
+            "inviati",
+            "condivisi",
+        ]),
+        action: CmdAction::ReceivedList,
+        secondary: Vec::new(),
         copy: None,
         folder: None,
         admin: None,
@@ -2929,6 +2958,12 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
         CmdAction::NewsRefresh => ExecOutcome::Stay(
             "Apri «Novità» e premi «Aggiorna» per rileggere GitHub.".to_owned(),
         ),
+        CmdAction::ReceivedList => ExecOutcome::Stay(
+            "Apri «Ricevuti» per vedere note, link e file ricevuti.".to_owned(),
+        ),
+        CmdAction::ReceivedMarkRead => ExecOutcome::Stay(
+            "«Segna come letti» si usa nell'elenco Ricevuti.".to_owned(),
+        ),
     }
 }
 
@@ -3000,6 +3035,11 @@ struct LauncherApp {
     news_at: u64,
     news_cache: PathBuf,
     news_rx: Option<Receiver<Result<crate::news::News, String>>>,
+    /// Note, link e file mandati dagli altri utenti NOKK (`ricevuti.json`).
+    received: Vec<crate::received::ReceivedItem>,
+    received_path: PathBuf,
+    received_seen_path: PathBuf,
+    received_unread: Vec<String>,
     panel: bool,
     panel_selected: usize,
     actions: Vec<PanelAction>,
@@ -3053,6 +3093,14 @@ impl LauncherApp {
             .as_ref()
             .map(|cache| cache.fetched_at)
             .unwrap_or(0);
+        let received_path = crate::received::ReceivedConfig::from_root(&root, &config_path).path;
+        let received_seen_path = crate::received::seen_path(&config_path);
+        let received = crate::received::load_items(&received_path);
+        let seen = crate::received::load_seen(&received_seen_path);
+        let received_unread: Vec<String> = crate::received::new_items(&received, &seen)
+            .into_iter()
+            .map(|item| item.key())
+            .collect();
         let mut app = Self {
             palette,
             config,
@@ -3082,6 +3130,10 @@ impl LauncherApp {
             news_at,
             news_cache,
             news_rx: None,
+            received,
+            received_path,
+            received_seen_path,
+            received_unread,
             panel: false,
             panel_selected: 0,
             actions: Vec::new(),
@@ -3120,6 +3172,16 @@ impl LauncherApp {
                 item.subtitle = format!("● {} · Versioni e commit da GitHub", status.message());
             } else {
                 item.subtitle = format!("{} · Versioni e commit da GitHub", status.message());
+            }
+        }
+        // Pallino sulla voce «Ricevuti» quando ci sono voci non ancora viste.
+        if let Some(item) = self.results.iter_mut().find(|item| item.id == "received") {
+            if !self.received_unread.is_empty() {
+                item.icon = "●".to_owned();
+                item.subtitle = format!(
+                    "● {} cose nuove · Note, link e file da Telegram",
+                    self.received_unread.len()
+                );
             }
         }
         self.last_query = self.query.clone();
@@ -3222,6 +3284,103 @@ impl LauncherApp {
         self.scroll_to_selected = true;
         self.panel = false;
         self.actions.clear();
+    }
+
+    /// Ricostruisce l'elenco navigabile di «Ricevuti» (prima «Segna come letti»,
+    /// poi le voci dalla più recente).
+    fn refresh_received_results(&mut self) {
+        let mut results: Vec<ResultItem> = Vec::new();
+        results.push(ResultItem {
+            id: "received:mark".to_owned(),
+            title: "Segna come letti".to_owned(),
+            subtitle: format!(
+                "Aggiorna ricevuti-visti.json ({} voci)",
+                self.received.len()
+            ),
+            icon: "OK".to_owned(),
+            category: "Ricevuti".to_owned(),
+            keywords: Vec::new(),
+            action: CmdAction::ReceivedMarkRead,
+            secondary: Vec::new(),
+            copy: None,
+            folder: None,
+            admin: None,
+            needs_confirm: false,
+            title_hits: Vec::new(),
+            subtitle_hits: Vec::new(),
+            score: 0.0,
+            order: 0,
+            recent: None,
+        });
+        let mut order = 1usize;
+        for (index, item) in self.received.iter().enumerate().rev() {
+            let action = match crate::received::action_for(item, &self.received_path) {
+                crate::received::ReceivedAction::OpenPath(path) => CmdAction::OpenPath { path },
+                crate::received::ReceivedAction::OpenUrl(url) => CmdAction::OpenUrl { url },
+                crate::received::ReceivedAction::CopyText(text) => CmdAction::CopyText { text },
+            };
+            let copy = match &action {
+                CmdAction::CopyText { text } => Some(text.clone()),
+                _ => Some(item.headline()),
+            };
+            results.push(ResultItem {
+                id: format!("received:item:{index}"),
+                title: one_line(&item.headline(), 58),
+                subtitle: one_line(&item.meta_line(), 78),
+                icon: item.kind_icon().to_owned(),
+                category: "Ricevuti".to_owned(),
+                keywords: Vec::new(),
+                action,
+                secondary: Vec::new(),
+                copy,
+                folder: None,
+                admin: None,
+                needs_confirm: false,
+                title_hits: Vec::new(),
+                subtitle_hits: Vec::new(),
+                score: 0.0,
+                order,
+                recent: None,
+            });
+            order += 1;
+        }
+        self.results = results;
+        self.selected = 0;
+        self.scroll_to_selected = true;
+        self.panel = false;
+        self.actions.clear();
+    }
+
+    /// Apre l'elenco «Ricevuti»: rilegge i file e calcola le voci non viste.
+    fn open_received(&mut self, ctx: &egui::Context) {
+        self.received = crate::received::load_items(&self.received_path);
+        let seen = crate::received::load_seen(&self.received_seen_path);
+        self.received_unread = crate::received::new_items(&self.received, &seen)
+            .into_iter()
+            .map(|item| item.key())
+            .collect();
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "received");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Ricevuti".to_owned(),
+                extension_id: "received".to_owned(),
+                command: "received".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        self.refresh_received_results();
+        self.notice = None;
+        self.notice_warn = false;
+        ctx.request_repaint();
     }
 
     /// Apre l'elenco «Novità»: mostra subito la cache e aggiorna da GitHub se
@@ -3335,6 +3494,24 @@ impl LauncherApp {
         item_id: Option<&str>,
         confirmed: bool,
     ) {
+        if matches!(action, CmdAction::ReceivedList) {
+            self.open_received(ctx);
+            return;
+        }
+        if matches!(action, CmdAction::ReceivedMarkRead) {
+            self.received = crate::received::load_items(&self.received_path);
+            let saved = crate::received::mark_all_read(&self.received_seen_path, &self.received);
+            self.received_unread.clear();
+            self.refresh_received_results();
+            self.notice = Some(if saved {
+                format!("Segnate come lette {} voci.", self.received.len())
+            } else {
+                "Non riesco a scrivere ricevuti-visti.json.".to_owned()
+            });
+            self.notice_warn = !saved;
+            ctx.request_repaint();
+            return;
+        }
         if matches!(action, CmdAction::NewsRefresh) {
             self.start_news_refresh(ctx);
             return;
@@ -4520,7 +4697,7 @@ mod tests {
         let list = builtin_commands(&json!({}), Some("ciao"));
         let ids: Vec<&str> = list.iter().map(|command| command.id.as_str()).collect();
         for wanted in [
-            "ask", "news", "web:google", "web:youtube", "web:wikipedia", "web:github", "calc",
+            "ask", "news", "received", "web:google", "web:youtube", "web:wikipedia", "web:github", "calc",
             "media:play", "media:next", "media:prev", "media:spotify", "media:playlist",
             "system:lock", "system:sleep", "system:shutdown", "system:restart",
             "system:task-manager", "system:settings", "system:screenshot", "clipboard",
@@ -4545,6 +4722,36 @@ mod tests {
         let rows = crate::news::list_items(&crate::news::News::default(), "0.1.0");
         assert_eq!(rows[0].title, "Aggiorna");
         assert!(rows[0].url.is_none());
+    }
+
+    #[test]
+    fn received_command_opens_the_telegram_list() {
+        let results = build_results("ricevuti", &json!({}), &[], None);
+        let received = results
+            .iter()
+            .find(|item| item.id == "received")
+            .expect("voce Ricevuti nel launcher");
+        assert!(matches!(received.action, CmdAction::ReceivedList));
+        assert!(received.keywords.iter().any(|keyword| keyword == "telegram"));
+        // Le voci ricevute diventano righe con l'azione giusta.
+        let dir = temp_dir("received");
+        let data = dir.join("ricevuti.json");
+        let items = crate::received::parse_items(&json!([
+            {"id": "a1", "from": "Franz", "kind": "testo", "text": "Ciao", "date": "2026-12-25T16:08:00"},
+            {"id": "a2", "from": "Franz", "kind": "link", "text": "https://example.com", "date": "2026-12-25T16:09:00"},
+            {"id": "a3", "from": "Franz", "kind": "file", "file_name": "nome.pdf", "size": 2048, "date": "2026-12-25T16:10:00"}
+        ]));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].announce(), "📨 Franz: Ciao");
+        assert_eq!(
+            items[2].announce(),
+            "📨 Franz ti ha mandato un file: nome.pdf"
+        );
+        assert!(matches!(
+            crate::received::action_for(&items[0], &data),
+            crate::received::ReceivedAction::CopyText(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -192,13 +192,14 @@ pub enum Tab {
     Clipboard,
     Nokk,
     News,
+    Received,
     /// Non sta nell'elenco `widgets`: si apre dall'ingranaggio in fondo al rail.
     Settings,
 }
 
 impl Tab {
     /// Le schede che si possono accendere e spegnere dalle impostazioni.
-    const WIDGETS: [Tab; 7] = [
+    const WIDGETS: [Tab; 8] = [
         Tab::Music,
         Tab::Weather,
         Tab::System,
@@ -206,6 +207,7 @@ impl Tab {
         Tab::Clipboard,
         Tab::Nokk,
         Tab::News,
+        Tab::Received,
     ];
 
     fn key(self) -> &'static str {
@@ -217,6 +219,7 @@ impl Tab {
             Tab::Clipboard => "clipboard",
             Tab::Nokk => "nokk",
             Tab::News => "news",
+            Tab::Received => "received",
             Tab::Settings => "settings",
         }
     }
@@ -230,6 +233,7 @@ impl Tab {
             Tab::Clipboard => "Appunti",
             Tab::Nokk => "NOKK",
             Tab::News => "Novità",
+            Tab::Received => "Ricevuti",
             Tab::Settings => "Impostazioni",
         }
     }
@@ -243,6 +247,7 @@ impl Tab {
             Tab::Clipboard => "clipboard",
             Tab::Nokk => "spark",
             Tab::News => "news",
+            Tab::Received => "inbox",
             Tab::Settings => "gear",
         }
     }
@@ -256,6 +261,7 @@ impl Tab {
             "clipboard" => Some(Tab::Clipboard),
             "nokk" => Some(Tab::Nokk),
             "news" => Some(Tab::News),
+            "received" => Some(Tab::Received),
             _ => None,
         }
     }
@@ -490,6 +496,13 @@ fn voice_meter(ui: &mut egui::Ui, palette: &Palette, level: f32, threshold: f32)
 
 // ---------------------------------------------------------------- app
 
+/// Avviso a comparsa per una cosa ricevuta: sparisce da solo dopo qualche secondo.
+#[derive(Clone, Debug)]
+struct ReceivedToast {
+    message: String,
+    until: Instant,
+}
+
 pub struct Dock {
     palette: Palette,
     snapshot: Snapshot,
@@ -523,6 +536,16 @@ pub struct Dock {
     news_cache: PathBuf,
     news_rx: Option<std::sync::mpsc::Receiver<Result<crate::news::News, String>>>,
     news_notice: Option<String>,
+    /// Note, link e file mandati da altri utenti NOKK (`ricevuti.json`).
+    received: Vec<crate::received::ReceivedItem>,
+    received_path: PathBuf,
+    received_seen_path: PathBuf,
+    received_rx: Option<std::sync::mpsc::Receiver<crate::received::ReceivedEvent>>,
+    /// Chiavi delle voci arrivate dopo l'apertura (pallino sulla scheda).
+    received_unread: Vec<String>,
+    /// Avviso a comparsa dentro la dock, con clic che apre «Ricevuti».
+    received_toast: Option<ReceivedToast>,
+    received_notice: Option<String>,
     /// Ultimo messaggio delle impostazioni (avvio automatico, ricarica).
     notice: Option<String>,
     left_at: Option<Instant>,
@@ -598,6 +621,15 @@ impl Dock {
             .as_ref()
             .map(|cache| cache.fetched_at)
             .unwrap_or(0);
+        let received_path = crate::received::ReceivedConfig::from_root(&root, &config_path).path;
+        let received_seen_path = crate::received::seen_path(&config_path);
+        let received = crate::received::load_items(&received_path);
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        crate::received::spawn_watch(
+            received_path.clone(),
+            received_seen_path.clone(),
+            received_tx,
+        );
         let layout = Layout::from_config(&root);
         let radius = root
             .get("theme")
@@ -637,6 +669,13 @@ impl Dock {
             news_cache,
             news_rx: None,
             news_notice: None,
+            received,
+            received_path,
+            received_seen_path,
+            received_rx: Some(received_rx),
+            received_unread: Vec::new(),
+            received_toast: None,
+            received_notice: None,
             notice: None,
             left_at: None,
             config_path,
@@ -900,6 +939,11 @@ impl Dock {
 
     /// Riga che riassume la scheda scelta, per la pillola chiusa.
     fn compact_line(&self) -> String {
+        if let Some(toast) = &self.received_toast {
+            if Instant::now() < toast.until {
+                return toast.message.clone();
+            }
+        }
         match self.tab {
             Tab::Music => {
                 let music = &self.snapshot.music;
@@ -933,6 +977,13 @@ impl Dock {
                     "Novità da GitHub".to_owned()
                 } else {
                     crate::news::update_status(&self.news, crate::news::CURRENT_VERSION).message()
+                }
+            }
+            Tab::Received => {
+                if self.received.is_empty() {
+                    "Nessuna cosa ricevuta".to_owned()
+                } else {
+                    format!("Ricevuti · {}", self.received.len())
                 }
             }
             Tab::Settings => "Impostazioni del dock".to_owned(),
@@ -984,8 +1035,13 @@ impl Dock {
         );
 
         let center_y = rect.center().y;
+        let toast = self
+            .received_toast
+            .as_ref()
+            .filter(|toast| Instant::now() < toast.until)
+            .map(|toast| toast.message.clone());
         match self.art.clone() {
-            Some((_, texture)) if self.tab == Tab::Music => {
+            Some((_, texture)) if self.tab == Tab::Music && toast.is_none() => {
                 let cover =
                     Rect::from_center_size(egui::pos2(rect.left() + 26.0, center_y), Vec2::splat(26.0));
                 // Rettangolo con la texture dentro: è quello che dà gli angoli
@@ -1002,8 +1058,8 @@ impl Dock {
                 painter,
                 egui::pos2(rect.left() + 24.0, center_y),
                 15.0,
-                self.tab.icon(),
-                palette.muted,
+                if toast.is_some() { "inbox" } else { self.tab.icon() },
+                if toast.is_some() { palette.accent } else { palette.muted },
                 palette.panel,
             ),
         }
@@ -1013,14 +1069,36 @@ impl Dock {
         let listening = self.listening_enabled();
         let room = rect.right() - if listening { 124.0 } else { 74.0 } - 8.0
             - (rect.left() + 42.0);
-        let line = fit_text(painter, &self.compact_line(), &font, room);
+        let text = toast.unwrap_or_else(|| self.compact_line());
+        let line = fit_text(painter, &text, &font, room);
         painter.text(
             egui::pos2(rect.left() + 42.0, center_y),
             Align2::LEFT_CENTER,
             line,
             font,
-            palette.text,
+            if self.received_toast.is_some() {
+                palette.accent
+            } else {
+                palette.text
+            },
         );
+        // Clic sull'avviso nella pillola: apre «Ricevuti».
+        if self.received_toast.is_some() {
+            let clicked = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with("received-toast-pill"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            if clicked {
+                self.tab = Tab::Received;
+                self.received_toast = None;
+                self.received_unread.clear();
+                self.set_target(true);
+            }
+        }
         painter.text(
             egui::pos2(rect.right() - 74.0, center_y),
             Align2::RIGHT_CENTER,
@@ -1102,6 +1180,13 @@ impl Dock {
         let gear = 34.0;
         let chip_width = (rail.width() - gear - gap - gap * (count - 1.0)) / count;
         let news_update = self.has_news_update();
+        let received_unread = !self.received_unread.is_empty();
+        // Con molte schede il rail si stringe: icona e testo più piccoli.
+        let tight = count > 6.0;
+        let icon_at = if tight { 10.0 } else { 14.0 };
+        let icon_size = if tight { 10.0 } else { 12.0 };
+        let text_at = if tight { 20.0 } else { 26.0 };
+        let label_size = if tight { 10.0 } else { 11.5 };
         for (index, tab) in self.tabs.clone().iter().enumerate() {
             let chip = Rect::from_min_size(
                 egui::pos2(rail.left() + index as f32 * (chip_width + gap), rail.top()),
@@ -1128,21 +1213,21 @@ impl Dock {
             painter.rect_filled(chip, CornerRadius::same(10), background);
             draw_icon(
                 painter,
-                egui::pos2(chip.left() + 14.0, chip.center().y),
-                12.0,
+                egui::pos2(chip.left() + icon_at, chip.center().y),
+                icon_size,
                 tab.icon(),
                 foreground,
                 background,
             );
             painter.text(
-                egui::pos2(chip.left() + 26.0, chip.center().y),
+                egui::pos2(chip.left() + text_at, chip.center().y),
                 Align2::LEFT_CENTER,
                 tab.label(),
-                FontId::proportional(11.5),
+                FontId::proportional(label_size),
                 foreground,
             );
-            // Pallino sulla scheda «Novità» quando c'è una versione nuova.
-            if *tab == Tab::News && news_update {
+            // Pallino sulle schede con qualcosa di nuovo da vedere.
+            if (*tab == Tab::News && news_update) || (*tab == Tab::Received && received_unread) {
                 painter.circle_filled(
                     egui::pos2(chip.right() - 9.0, chip.top() + 9.0),
                     3.0,
@@ -1214,7 +1299,54 @@ impl Dock {
             Tab::Clipboard => self.page_clipboard(&mut area),
             Tab::Nokk => self.page_nokk(&mut area, ctx),
             Tab::News => self.page_news(&mut area, ctx),
+            Tab::Received => self.page_received(&mut area),
             Tab::Settings => self.page_settings(&mut area, ctx),
+        }
+
+        // Avviso a comparsa sopra il pannello: un clic apre «Ricevuti».
+        if let Some(toast) = self.received_toast.clone() {
+            let width = (rect.width() - 36.0).clamp(180.0, 420.0);
+            let pos = egui::pos2(rect.left() + 18.0, rect.bottom() - 54.0);
+            let clicked = egui::Area::new(egui::Id::new("nokk-received-toast"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    let (toast_rect, response) =
+                        ui.allocate_exact_size(Vec2::new(width, 40.0), egui::Sense::click());
+                    let painter = ui.painter();
+                    painter.rect_filled(toast_rect, CornerRadius::same(12), palette.accent);
+                    let line = fit_text(
+                        painter,
+                        &toast.message,
+                        &FontId::proportional(11.5),
+                        width - 24.0,
+                    );
+                    painter.text(
+                        egui::pos2(toast_rect.left() + 12.0, toast_rect.top() + 12.0),
+                        Align2::LEFT_CENTER,
+                        line,
+                        FontId::proportional(11.5),
+                        palette.on_accent,
+                    );
+                    painter.text(
+                        egui::pos2(toast_rect.left() + 12.0, toast_rect.top() + 28.0),
+                        Align2::LEFT_CENTER,
+                        "Clic per aprire Ricevuti",
+                        FontId::proportional(9.0),
+                        palette.on_accent,
+                    );
+                    response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                })
+                .inner;
+            if clicked {
+                self.tab = Tab::Received;
+                self.received_toast = None;
+                self.received_unread.clear();
+                self.set_target(true);
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -1848,6 +1980,137 @@ impl Dock {
         }
         if let Some(url) = open {
             let _ = crate::launcher::open_target(&url);
+        }
+    }
+
+    /// Scheda «Ricevuti»: note, link e file mandati con il bot Telegram.
+    fn page_received(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let items = self.received.clone();
+        let mut refresh = false;
+        let mut mark = false;
+        let mut open: Option<crate::received::ReceivedAction> = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Ricevuti · {}", items.len()))
+                    .size(14.0)
+                    .color(palette.text)
+                    .strong(),
+            );
+            if chip(ui, "Segna come letti", !self.received_unread.is_empty(), &palette) {
+                mark = true;
+            }
+            if chip(ui, "Aggiorna", false, &palette) {
+                refresh = true;
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "Da Telegram ({}) · clic per aprire file, link o copiare il testo.",
+                self.received_path.display()
+            ))
+            .size(9.0)
+            .color(palette.muted),
+        );
+        if let Some(notice) = &self.received_notice {
+            ui.label(RichText::new(notice).size(10.0).color(palette.muted));
+        }
+        ui.add_space(6.0);
+        if items.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Nessuna cosa ricevuta. Le note, i link e i file mandati al bot Telegram compaiono qui.",
+                )
+                .size(11.5)
+                .color(palette.muted),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("dock-received")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for item in items.iter().rev() {
+                        let card = egui::Frame::NONE
+                            .fill(palette.soft)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(item.meta_line())
+                                            .size(9.0)
+                                            .color(palette.muted),
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(crate::small::compact_text(
+                                        &item.headline(),
+                                        90,
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.text)
+                                    .strong(),
+                                );
+                                let summary = item.summary(110);
+                                if !summary.is_empty() && summary != item.headline() {
+                                    ui.label(
+                                        RichText::new(crate::small::compact_text(&summary, 110))
+                                            .size(9.5)
+                                            .color(palette.muted),
+                                    );
+                                }
+                            });
+                        let response = ui
+                            .interact(
+                                card.response.rect,
+                                card.response.id.with("received-row"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.clicked() {
+                            open = Some(crate::received::action_for(item, &self.received_path));
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+        if refresh {
+            self.received = crate::received::load_items(&self.received_path);
+            self.received_notice = Some(format!("Letto: {}", self.received_path.display()));
+        }
+        if mark {
+            let saved = crate::received::mark_all_read(&self.received_seen_path, &self.received);
+            self.received_unread.clear();
+            self.received_toast = None;
+            self.received_notice = Some(if saved {
+                format!("{} voci segnate come lette.", self.received.len())
+            } else {
+                "Non riesco a scrivere ricevuti-visti.json.".to_owned()
+            });
+        }
+        if let Some(action) = open {
+            self.received_notice = Some(match action {
+                crate::received::ReceivedAction::OpenPath(path) => {
+                    match crate::launcher::open_target(&path) {
+                        Ok(()) => format!("Apro {}", crate::small::compact_text(&path, 60)),
+                        Err(error) => error,
+                    }
+                }
+                crate::received::ReceivedAction::OpenUrl(url) => {
+                    match crate::launcher::open_target(&url) {
+                        Ok(()) => format!("Apro {}", crate::small::compact_text(&url, 60)),
+                        Err(error) => error,
+                    }
+                }
+                crate::received::ReceivedAction::CopyText(text) => {
+                    if crate::launcher::copy_to_clipboard(&text) {
+                        format!("Copiato: {}", crate::small::compact_text(&text, 60))
+                    } else {
+                        "Non riesco a copiare negli appunti.".to_owned()
+                    }
+                }
+            });
         }
     }
 
@@ -3151,6 +3414,51 @@ impl eframe::App for Dock {
             ctx.request_repaint();
         }
 
+        // Cose ricevute con il bot Telegram: il thread manda un evento quando
+        // il file cambia; le voci nuove compaiono come avviso nella dock.
+        let mut received_event = None;
+        if let Some(rx) = &self.received_rx {
+            while let Ok(event) = rx.try_recv() {
+                received_event = Some(event);
+            }
+        }
+        if let Some(event) = received_event {
+            self.received = event.items;
+            if !event.new.is_empty() {
+                let newest = event.new.last().map(|item| item.announce()).unwrap_or_default();
+                let extra = event.new.len().saturating_sub(1);
+                let message = if extra > 0 {
+                    format!("{newest} (+{extra})")
+                } else {
+                    newest
+                };
+                self.received_toast = Some(ReceivedToast {
+                    message,
+                    until: Instant::now() + Duration::from_secs(10),
+                });
+                for item in &event.new {
+                    let key = item.key();
+                    if !self.received_unread.contains(&key) {
+                        self.received_unread.push(key);
+                    }
+                }
+                if self.tab == Tab::Received {
+                    self.received_notice = None;
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self
+            .received_toast
+            .as_ref()
+            .is_some_and(|toast| Instant::now() >= toast.until)
+        {
+            self.received_toast = None;
+        }
+        if self.received_toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
         // Il pannello delle impostazioni aperto e' un uso diretto lungo: NOKK
         // puo' tenere caricati i modelli finche' resta aperto.
         crate::power::set_settings_open(self.target_open && self.tab == Tab::Settings);
@@ -3621,6 +3929,26 @@ fn draw_icon(
                 Rect::from_center_size(center + Vec2::new(0.0, -r * 0.85), Vec2::new(r * 0.8, r * 0.35)),
                 CornerRadius::same(2),
                 color,
+            );
+        }
+        "inbox" => {
+            // Busta: rettangolo e due linee incrociate dalla parte alta.
+            let body = Rect::from_center_size(center, Vec2::new(r * 1.7, r * 1.2));
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let flap = Stroke::new(stroke.width * 0.85, color);
+            painter.line_segment(
+                [
+                    egui::pos2(body.left() + 1.0, body.top() + 1.0),
+                    egui::pos2(center.x, center.y + r * 0.15),
+                ],
+                flap,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(body.right() - 1.0, body.top() + 1.0),
+                    egui::pos2(center.x, center.y + r * 0.15),
+                ],
+                flap,
             );
         }
         "news" => {

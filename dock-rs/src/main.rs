@@ -24,6 +24,7 @@ mod tools;
 mod launcher;
 mod native;
 mod news;
+mod received;
 mod power;
 mod small;
 mod voice;
