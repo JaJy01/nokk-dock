@@ -814,9 +814,15 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                // Legge la richiesta prima di rispondere: se il server chiude
+                // con dati non letti, Windows risponde con un reset e il
+                // client non vede mai il 403.
+                let mut request = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut request);
                 let _ = stream.write_all(
                     b"HTTP/1.1 403 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
                 );
+                let _ = std::io::Write::flush(&mut stream);
             }
         });
         let error = fetch_from(
