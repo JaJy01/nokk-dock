@@ -1322,6 +1322,8 @@ pub enum CmdAction {
     RecentFiles,
     SearchFiles { name: String },
     Help,
+    /// Ricarica release e commit da GitHub nella sezione «Novità».
+    NewsRefresh,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1663,6 +1665,40 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
         action: CmdAction::Help,
         secondary: Vec::new(),
         copy: Some("?".to_owned()),
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "news".to_owned(),
+        title: "Novità".to_owned(),
+        subtitle: "Versioni e ultimi commit di NOKK Dock da GitHub".to_owned(),
+        icon: "NG".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&[
+            "novità",
+            "novita",
+            "aggiornamenti",
+            "aggiorna",
+            "update",
+            "release",
+            "versioni",
+            "versione",
+            "commit",
+            "github",
+            "changelog",
+        ]),
+        action: CmdAction::NewsRefresh,
+        secondary: vec![SecondaryAction {
+            id: "news-github".to_owned(),
+            title: "Apri GitHub".to_owned(),
+            subtitle: "https://github.com/MrFranz2010/nokk-dock".to_owned(),
+            icon: "GH".to_owned(),
+            action: CmdAction::OpenUrl {
+                url: "https://github.com/MrFranz2010/nokk-dock".to_owned(),
+            },
+        }],
+        copy: None,
         folder: None,
         admin: None,
         needs_confirm: false,
@@ -2416,7 +2452,7 @@ pub fn read_clipboard() -> Option<String> {
 /// Apre un indirizzo, un file o una cartella con il programma predefinito.
 /// Su Windows passa da Windows stesso: niente `cmd`, quindi `&` e `%` nei
 /// percorsi o negli indirizzi non vengono interpretati come comandi.
-fn open_target(target: &str) -> Result<(), String> {
+pub(crate) fn open_target(target: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         if crate::native::shell_open(target) {
@@ -2890,6 +2926,9 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
             command: "aiuto".to_owned(),
             items: tools::help_items(),
         },
+        CmdAction::NewsRefresh => ExecOutcome::Stay(
+            "Apri «Novità» e premi «Aggiorna» per rileggere GitHub.".to_owned(),
+        ),
     }
 }
 
@@ -2955,6 +2994,12 @@ struct LauncherApp {
     reminders_at: Instant,
     clipboard: Option<String>,
     clipboard_at: Instant,
+    /// Ultime release e commit letti da GitHub (dalla cache o dalla rete).
+    news: crate::news::News,
+    /// Secondi Unix dell'ultimo download riuscito; 0 se manca la cache.
+    news_at: u64,
+    news_cache: PathBuf,
+    news_rx: Option<Receiver<Result<crate::news::News, String>>>,
     panel: bool,
     panel_selected: usize,
     actions: Vec<PanelAction>,
@@ -2998,6 +3043,16 @@ impl LauncherApp {
         let extensions_cache = extensions::cache_path(&config_path);
         let extensions = extensions::load_cache(&extensions_cache);
         let stop_path = config_path.with_file_name("launcher.stop");
+        let news_cache = crate::news::cache_path(&config_path);
+        let cached_news = crate::news::load_cache(&news_cache);
+        let news = cached_news
+            .as_ref()
+            .map(|cache| cache.news.clone())
+            .unwrap_or_default();
+        let news_at = cached_news
+            .as_ref()
+            .map(|cache| cache.fetched_at)
+            .unwrap_or(0);
         let mut app = Self {
             palette,
             config,
@@ -3023,6 +3078,10 @@ impl LauncherApp {
             reminders_at: Instant::now() - Duration::from_secs(1),
             clipboard,
             clipboard_at: Instant::now(),
+            news,
+            news_at,
+            news_cache,
+            news_rx: None,
             panel: false,
             panel_selected: 0,
             actions: Vec::new(),
@@ -3053,6 +3112,16 @@ impl LauncherApp {
             &self.extensions,
             &self.reminders,
         );
+        // Pallino sulla voce «Novità» quando c'è una versione nuova.
+        if let Some(item) = self.results.iter_mut().find(|item| item.id == "news") {
+            let status = crate::news::update_status(&self.news, crate::news::CURRENT_VERSION);
+            if status.has_update() {
+                item.icon = "●".to_owned();
+                item.subtitle = format!("● {} · Versioni e commit da GitHub", status.message());
+            } else {
+                item.subtitle = format!("{} · Versioni e commit da GitHub", status.message());
+            }
+        }
         self.last_query = self.query.clone();
         self.dirty = false;
         if let Some(id) = keep_id {
@@ -3094,6 +3163,96 @@ impl LauncherApp {
     fn remember_id(&mut self, id: &str) {
         push_recent(&mut self.root, id);
         write_config(&self.config_path, &self.root);
+    }
+
+    /// Rilegge release e commit da GitHub su un thread (la cache vale 30 minuti).
+    fn start_news_refresh(&mut self, ctx: &egui::Context) {
+        if self.news_rx.is_some() {
+            return;
+        }
+        let token = crate::news::token_from(&self.root);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::news::fetch(token.as_deref());
+            let _ = tx.send(result);
+        });
+        self.news_rx = Some(rx);
+        self.notice = Some("Aggiorno da GitHub…".to_owned());
+        self.notice_warn = false;
+        ctx.request_repaint();
+    }
+
+    /// Ricostruisce l'elenco navigabile di «Novità» dalle ultime righe lette.
+    fn refresh_news_results(&mut self) {
+        let rows = crate::news::list_items(&self.news, crate::news::CURRENT_VERSION);
+        self.results = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let action = match &row.url {
+                    Some(url) => CmdAction::OpenUrl { url: url.clone() },
+                    None => CmdAction::NewsRefresh,
+                };
+                ResultItem {
+                    id: if row.url.is_none() {
+                        "news:refresh".to_owned()
+                    } else {
+                        format!("news:item:{index}")
+                    },
+                    title: row.title,
+                    subtitle: row.subtitle,
+                    icon: row.icon,
+                    category: row.category,
+                    keywords: Vec::new(),
+                    action,
+                    secondary: Vec::new(),
+                    copy: row.copy,
+                    folder: None,
+                    admin: None,
+                    needs_confirm: false,
+                    title_hits: Vec::new(),
+                    subtitle_hits: Vec::new(),
+                    score: 0.0,
+                    order: index,
+                    recent: None,
+                }
+            })
+            .collect();
+        self.selected = 0;
+        self.scroll_to_selected = true;
+        self.panel = false;
+        self.actions.clear();
+    }
+
+    /// Apre l'elenco «Novità»: mostra subito la cache e aggiorna da GitHub se
+    /// è vecchia (o se lo chiede «Aggiorna»).
+    fn open_news(&mut self, ctx: &egui::Context, force: bool) {
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "news");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Novità".to_owned(),
+                extension_id: "news".to_owned(),
+                command: "news".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        self.refresh_news_results();
+        self.notice = None;
+        self.notice_warn = false;
+        let fresh = crate::news::cache_is_fresh(self.news_at, crate::news::now_secs());
+        if force || !fresh {
+            self.start_news_refresh(ctx);
+        }
+        ctx.request_repaint();
     }
 
     fn remember(&mut self, id: &str) {
@@ -3176,6 +3335,10 @@ impl LauncherApp {
         item_id: Option<&str>,
         confirmed: bool,
     ) {
+        if matches!(action, CmdAction::NewsRefresh) {
+            self.start_news_refresh(ctx);
+            return;
+        }
         if let CmdAction::Media(MediaAction::PlayPlaylist { name }) = &action {
             if !name.trim().is_empty() && (confirmed || DesktopMode::from_file(&self.config_path) != DesktopMode::Ask) {
                 let action = action.clone();
@@ -3247,6 +3410,10 @@ impl LauncherApp {
         let Some(item) = self.results.get(self.selected).cloned() else {
             return;
         };
+        if item.id == "news" {
+            self.open_news(ctx, false);
+            return;
+        }
         let already = self
             .pending_confirm
             .as_ref()
@@ -3276,6 +3443,64 @@ impl LauncherApp {
         if let Some((outcome, id)) = received {
             self.pending_rx = None;
             self.apply_outcome(outcome, ctx, id.as_deref());
+        }
+        // Esito dell'aggiornamento di «Novità» da GitHub.
+        let mut news_got: Option<Result<crate::news::News, String>> = None;
+        let mut news_drop = false;
+        if let Some(rx) = &self.news_rx {
+            match rx.try_recv() {
+                Ok(result) => news_got = Some(result),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => news_drop = true,
+            }
+        }
+        if news_drop {
+            self.news_rx = None;
+        }
+        if let Some(result) = news_got {
+            self.news_rx = None;
+            let viewing = self
+                .ext_view
+                .as_ref()
+                .is_some_and(|view| view.extension_id == "news");
+            match result {
+                Ok(news) => {
+                    let now = crate::news::now_secs();
+                    let cache = crate::news::Cache {
+                        fetched_at: now,
+                        news: news.clone(),
+                    };
+                    crate::news::save_cache(&self.news_cache, &cache);
+                    self.news = news;
+                    self.news_at = now;
+                    if viewing {
+                        self.refresh_news_results();
+                        self.notice = None;
+                        self.notice_warn = false;
+                    } else {
+                        if self
+                            .notice
+                            .as_deref()
+                            .is_some_and(|text| text.starts_with("Aggiorno da GitHub"))
+                        {
+                            self.notice = None;
+                        }
+                        self.dirty = true;
+                    }
+                }
+                Err(error) => {
+                    self.notice = Some(if self.news_at > 0 {
+                        format!("{error} Mostro l'ultima lista salvata.")
+                    } else {
+                        format!("{error} Nessuna lista salvata.")
+                    });
+                    self.notice_warn = true;
+                    if viewing {
+                        self.refresh_news_results();
+                    }
+                }
+            }
+            ctx.request_repaint();
         }
         if let Some(rx) = &self.apps_rx {
             if let Ok(scanned) = rx.try_recv() {
@@ -4295,7 +4520,7 @@ mod tests {
         let list = builtin_commands(&json!({}), Some("ciao"));
         let ids: Vec<&str> = list.iter().map(|command| command.id.as_str()).collect();
         for wanted in [
-            "ask", "web:google", "web:youtube", "web:wikipedia", "web:github", "calc",
+            "ask", "news", "web:google", "web:youtube", "web:wikipedia", "web:github", "calc",
             "media:play", "media:next", "media:prev", "media:spotify", "media:playlist",
             "system:lock", "system:sleep", "system:shutdown", "system:restart",
             "system:task-manager", "system:settings", "system:screenshot", "clipboard",
@@ -4306,6 +4531,20 @@ mod tests {
         assert!(clipboard.subtitle.contains("ciao"));
         assert!(clipboard.secondary.iter().any(|action| action.title == "Apri come testo"));
         assert!(!ids.iter().any(|id| id.starts_with("desktop:")));
+    }
+
+    #[test]
+    fn news_command_opens_the_github_list() {
+        let results = build_results("novità", &json!({}), &[], None);
+        let news = results
+            .iter()
+            .find(|item| item.id == "news")
+            .expect("voce Novità nel launcher");
+        assert!(matches!(news.action, CmdAction::NewsRefresh));
+        assert!(news.secondary.iter().any(|action| matches!(&action.action, CmdAction::OpenUrl { url } if url.contains("github.com/MrFranz2010/nokk-dock"))));
+        let rows = crate::news::list_items(&crate::news::News::default(), "0.1.0");
+        assert_eq!(rows[0].title, "Aggiorna");
+        assert!(rows[0].url.is_none());
     }
 
     #[test]

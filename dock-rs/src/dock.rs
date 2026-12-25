@@ -191,19 +191,21 @@ pub enum Tab {
     Clock,
     Clipboard,
     Nokk,
+    News,
     /// Non sta nell'elenco `widgets`: si apre dall'ingranaggio in fondo al rail.
     Settings,
 }
 
 impl Tab {
     /// Le schede che si possono accendere e spegnere dalle impostazioni.
-    const WIDGETS: [Tab; 6] = [
+    const WIDGETS: [Tab; 7] = [
         Tab::Music,
         Tab::Weather,
         Tab::System,
         Tab::Clock,
         Tab::Clipboard,
         Tab::Nokk,
+        Tab::News,
     ];
 
     fn key(self) -> &'static str {
@@ -214,6 +216,7 @@ impl Tab {
             Tab::Clock => "clock",
             Tab::Clipboard => "clipboard",
             Tab::Nokk => "nokk",
+            Tab::News => "news",
             Tab::Settings => "settings",
         }
     }
@@ -226,6 +229,7 @@ impl Tab {
             Tab::Clock => "Ora",
             Tab::Clipboard => "Appunti",
             Tab::Nokk => "NOKK",
+            Tab::News => "Novità",
             Tab::Settings => "Impostazioni",
         }
     }
@@ -238,6 +242,7 @@ impl Tab {
             Tab::Clock => "clock",
             Tab::Clipboard => "clipboard",
             Tab::Nokk => "spark",
+            Tab::News => "news",
             Tab::Settings => "gear",
         }
     }
@@ -250,6 +255,7 @@ impl Tab {
             "clock" => Some(Tab::Clock),
             "clipboard" => Some(Tab::Clipboard),
             "nokk" => Some(Tab::Nokk),
+            "news" => Some(Tab::News),
             _ => None,
         }
     }
@@ -510,6 +516,13 @@ pub struct Dock {
     /// Esito del controllo aggiornamenti e canale da cui arriva.
     update: Option<String>,
     update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// Ultime release e commit di NOKK Dock letti da GitHub (cache o rete).
+    news: crate::news::News,
+    /// Secondi Unix dell'ultimo download riuscito; 0 se manca la cache.
+    news_at: u64,
+    news_cache: PathBuf,
+    news_rx: Option<std::sync::mpsc::Receiver<Result<crate::news::News, String>>>,
+    news_notice: Option<String>,
     /// Ultimo messaggio delle impostazioni (avvio automatico, ricarica).
     notice: Option<String>,
     left_at: Option<Instant>,
@@ -575,6 +588,16 @@ impl Dock {
         let fallback = crate::fallback::FallbackConfig::from_value(&root);
         let (inbox, weather_tx) = data::spawn(weather);
         let api_ready = !crate::api::ApiConfig::from_value(&root).api_key.is_empty();
+        let news_cache = crate::news::cache_path(&config_path);
+        let cached_news = crate::news::load_cache(&news_cache);
+        let news = cached_news
+            .as_ref()
+            .map(|cache| cache.news.clone())
+            .unwrap_or_default();
+        let news_at = cached_news
+            .as_ref()
+            .map(|cache| cache.fetched_at)
+            .unwrap_or(0);
         let layout = Layout::from_config(&root);
         let radius = root
             .get("theme")
@@ -609,6 +632,11 @@ impl Dock {
             autostart_checked: false,
             update: None,
             update_rx: None,
+            news,
+            news_at,
+            news_cache,
+            news_rx: None,
+            news_notice: None,
             notice: None,
             left_at: None,
             config_path,
@@ -900,6 +928,13 @@ impl Dock {
                 .cloned()
                 .unwrap_or_else(|| "Appunti vuoti".to_owned()),
             Tab::Nokk => "Chiedi a NOKK".to_owned(),
+            Tab::News => {
+                if self.news.is_empty() {
+                    "Novità da GitHub".to_owned()
+                } else {
+                    crate::news::update_status(&self.news, crate::news::CURRENT_VERSION).message()
+                }
+            }
             Tab::Settings => "Impostazioni del dock".to_owned(),
         }
     }
@@ -1066,6 +1101,7 @@ impl Dock {
         // L'ingranaggio delle impostazioni sta in fondo al rail, sempre uguale.
         let gear = 34.0;
         let chip_width = (rail.width() - gear - gap - gap * (count - 1.0)) / count;
+        let news_update = self.has_news_update();
         for (index, tab) in self.tabs.clone().iter().enumerate() {
             let chip = Rect::from_min_size(
                 egui::pos2(rail.left() + index as f32 * (chip_width + gap), rail.top()),
@@ -1105,6 +1141,18 @@ impl Dock {
                 FontId::proportional(11.5),
                 foreground,
             );
+            // Pallino sulla scheda «Novità» quando c'è una versione nuova.
+            if *tab == Tab::News && news_update {
+                painter.circle_filled(
+                    egui::pos2(chip.right() - 9.0, chip.top() + 9.0),
+                    3.0,
+                    if selected {
+                        palette.on_accent
+                    } else {
+                        palette.accent
+                    },
+                );
+            }
             if response.clicked() {
                 self.tab = *tab;
             }
@@ -1165,6 +1213,7 @@ impl Dock {
             Tab::Clock => self.page_clock(&mut area),
             Tab::Clipboard => self.page_clipboard(&mut area),
             Tab::Nokk => self.page_nokk(&mut area, ctx),
+            Tab::News => self.page_news(&mut area, ctx),
             Tab::Settings => self.page_settings(&mut area, ctx),
         }
     }
@@ -1681,6 +1730,125 @@ impl Dock {
         self.settings_open = 0.0;
         crate::native::reload_hotkey();
         self.notice = Some("dock.json ricaricato".to_owned());
+    }
+
+    /// Vero se l'ultima release di GitHub è più recente del binario.
+    fn has_news_update(&self) -> bool {
+        crate::news::update_status(&self.news, crate::news::CURRENT_VERSION).has_update()
+    }
+
+    /// Rilegge release e commit da GitHub su un thread; la cache vale 30 minuti
+    /// e `force` serve a «Aggiorna».
+    fn refresh_news(&mut self, ctx: &egui::Context, force: bool) {
+        if self.news_rx.is_some() {
+            return;
+        }
+        if !force && crate::news::cache_is_fresh(self.news_at, crate::news::now_secs()) {
+            return;
+        }
+        let token = crate::news::token_from(&self.root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::news::fetch(token.as_deref());
+            let _ = tx.send(result);
+        });
+        self.news_rx = Some(rx);
+        if self.news.is_empty() && self.news_notice.is_none() {
+            self.news_notice = Some("Controllo GitHub…".to_owned());
+        }
+        ctx.request_repaint();
+    }
+
+    /// Scheda «Novità»: stato della versione, release e ultimi commit di main.
+    fn page_news(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.refresh_news(ctx, false);
+        let palette = self.palette.clone();
+        let status = crate::news::update_status(&self.news, crate::news::CURRENT_VERSION);
+        let mut refresh = false;
+        let mut open: Option<String> = None;
+        ui.horizontal(|ui| {
+            let color = if status.has_update() {
+                palette.accent
+            } else {
+                palette.text
+            };
+            ui.label(
+                RichText::new(status.message())
+                    .size(14.0)
+                    .color(color)
+                    .strong(),
+            );
+            if chip(ui, "Aggiorna", false, &palette) {
+                refresh = true;
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "Versione attuale: v{} · release e commit di {} da GitHub (cache di 30 minuti).",
+                crate::news::clean_version(crate::news::CURRENT_VERSION),
+                crate::news::REPO
+            ))
+            .size(9.5)
+            .color(palette.muted),
+        );
+        if let Some(notice) = &self.news_notice {
+            ui.label(RichText::new(notice).size(10.0).color(palette.muted));
+        }
+        ui.add_space(6.0);
+        let rows = crate::news::list_items(&self.news, crate::news::CURRENT_VERSION);
+        egui::ScrollArea::vertical()
+            .id_salt("dock-news")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in &rows {
+                    let card = egui::Frame::NONE
+                        .fill(palette.soft)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&row.category)
+                                        .size(9.0)
+                                        .color(palette.muted),
+                                );
+                                ui.label(
+                                    RichText::new(crate::small::compact_text(&row.title, 90))
+                                        .size(12.0)
+                                        .color(palette.text)
+                                        .strong(),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(crate::small::compact_text(&row.subtitle, 120))
+                                    .size(9.5)
+                                    .color(palette.muted),
+                            );
+                        });
+                    let response = ui
+                        .interact(
+                            card.response.rect,
+                            card.response.id.with("news-row"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        match &row.url {
+                            Some(url) => open = Some(url.clone()),
+                            None => refresh = true,
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if refresh {
+            self.news_notice = Some("Aggiorno da GitHub…".to_owned());
+            self.refresh_news(ctx, true);
+        }
+        if let Some(url) = open {
+            let _ = crate::launcher::open_target(&url);
+        }
     }
 
     /// Guarda se il ramo remoto è più avanti del binario: la rete sta su un
@@ -2943,6 +3111,46 @@ impl eframe::App for Dock {
             self.update_rx = None;
         }
 
+        // Novità da GitHub: si mostra la cache e si aggiorna una volta sola
+        // ogni 30 minuti, così l'avvio non chiama GitHub a ogni apertura.
+        self.refresh_news(&ctx, false);
+        let mut news_got: Option<Result<crate::news::News, String>> = None;
+        let mut news_drop = false;
+        if let Some(rx) = &self.news_rx {
+            match rx.try_recv() {
+                Ok(result) => news_got = Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => news_drop = true,
+            }
+        }
+        if news_drop {
+            self.news_rx = None;
+        }
+        if let Some(result) = news_got {
+            self.news_rx = None;
+            match result {
+                Ok(news) => {
+                    let now = crate::news::now_secs();
+                    let cache = crate::news::Cache {
+                        fetched_at: now,
+                        news: news.clone(),
+                    };
+                    crate::news::save_cache(&self.news_cache, &cache);
+                    self.news = news;
+                    self.news_at = now;
+                    self.news_notice = None;
+                }
+                Err(error) => {
+                    self.news_notice = Some(if self.news_at > 0 {
+                        format!("{error} Mostro l'ultima lista salvata.")
+                    } else {
+                        format!("{error} Nessuna lista salvata.")
+                    });
+                }
+            }
+            ctx.request_repaint();
+        }
+
         // Il pannello delle impostazioni aperto e' un uso diretto lungo: NOKK
         // puo' tenere caricati i modelli finche' resta aperto.
         crate::power::set_settings_open(self.target_open && self.tab == Tab::Settings);
@@ -3414,6 +3622,20 @@ fn draw_icon(
                 CornerRadius::same(2),
                 color,
             );
+        }
+        "news" => {
+            let body = Rect::from_center_size(center, Vec2::new(r * 1.7, r * 1.5));
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let line = Stroke::new(stroke.width * 0.8, color);
+            for offset in [-0.35_f32, 0.05, 0.45] {
+                painter.line_segment(
+                    [
+                        center + Vec2::new(-r * 0.55, r * offset),
+                        center + Vec2::new(r * 0.55, r * offset),
+                    ],
+                    line,
+                );
+            }
         }
         "spark" => {
             painter.line_segment(

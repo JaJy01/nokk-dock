@@ -23,6 +23,7 @@ mod extensions;
 mod tools;
 mod launcher;
 mod native;
+mod news;
 mod power;
 mod small;
 mod voice;

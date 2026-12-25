@@ -243,6 +243,7 @@ Schede (l'ordine segue `widgets` in `dock.json`):
 | Ora | orologio grande, data in italiano, batteria e stato di rete |
 | Appunti | anteprima del testo negli appunti (con `xclip`/`wl-paste`), lunghezza, righe |
 | NOKK | riepilogo della configurazione API, «Apri la finestra» e «Cattura schermo» (lancia `dock-rs --ask-window --capture`) |
+| Novità | release e ultimi commit di `MrFranz2010/nokk-dock` letti da GitHub, con data, testo breve e link; in cima c'è lo stato rispetto alla versione in esecuzione («Nuova versione disponibile: vX.Y.Z (hai vA.B.C)», «Sei aggiornato») e il pulsante **Aggiorna**. Un pallino sulla scheda segnala una versione nuova. La cache vale 30 minuti e senza rete resta l'ultima lista salvata |
 
 Le icone (nota, sole, luna, nuvola, pioggia, neve, lampo, nebbia, batteria,
 appunti, NOKK) sono disegnate con le forme di `egui`: niente file, niente font
@@ -293,6 +294,16 @@ Comandi del primo giro:
   «Apri come testo» lo apre in un file temporaneo.
 - **Controllo del desktop** (se acceso in Impostazioni): leggi schermo (OCR),
   apri Blocco note, elenca finestre, scrivi testo, ferma l'azione.
+- **Novità**: «Novità» o «Aggiornamenti» apre l'elenco di release e ultimi
+  commit di `MrFranz2010/nokk-dock` letti da GitHub. In cima c'è «Aggiorna»,
+  poi lo stato («Nuova versione disponibile: vX.Y.Z (hai vA.B.C)» oppure «Sei
+  aggiornato»), le release e i commit di `main`; Invio su una voce apre il link
+  nel browser. La cache sta in `novita-cache.json` accanto a `dock.json` e vale
+  30 minuti: GitHub non si chiama a ogni apertura. Senza rete si mostra
+  l'ultima lista salvata con il messaggio dell'errore. La voce del launcher
+  prende un pallino quando c'è una versione nuova. Il token è facoltativo
+  (`github.token` in `dock.json`, oppure la variabile `GITHUB_TOKEN`): senza
+  token le chiamate sono pubbliche.
 - **Estensioni**: i comandi delle estensioni installate compaiono nella sezione
   «Estensioni» (vedi sotto).
 
@@ -519,7 +530,10 @@ configurazione del dock.
   "files": {
     "folders": []
   },
-  "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk"]
+  "github": {
+    "token": ""
+  },
+  "widgets": ["music", "weather", "system", "clock", "clipboard", "nokk", "news"]
 }
 ```
 
@@ -565,7 +579,8 @@ play) prende il colore — fra testo e sfondo — che contrasta di più.
 | `extensions.disabled` | vuoto | id (nomi delle cartelle) delle estensioni disabilitate |
 | `extensions.timeout` | `15` | secondi massimi di attesa per uno script di estensione (1–120); un manifest o un comando può indicare il suo `timeout` |
 | `files.folders` | vuoto | elenco di cartelle in cui cercare i file («file recenti», «file <nome>»); vuoto = Documenti, Download e Scrivania della cartella utente. Accetta `~/…` |
-| `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`; `settings` non è elencabile) |
+| `github.token` | vuoto | token GitHub facoltativo per la sezione «Novità» (header `Authorization: Bearer`); vale anche la variabile d'ambiente `GITHUB_TOKEN`. Senza token le chiamate restano non autenticate e rispettano il limite pubblico di GitHub |
+| `widgets` | schede tutte | quali schede mostrare e in che ordine (`music`, `weather`, `system`, `clock`, `clipboard`, `nokk`, `news`; `settings` non è elencabile) |
 
 Se il file manca o è corrotto si usano i default e la finestra mostra «Chiave API
 mancante» nel footer. La chiave non finisce mai nei log.
@@ -678,6 +693,12 @@ lettura lenta non ferma le altre e l'interfaccia non blocca mai il disegno.
   valida, già in uso da un altro programma, errore di Windows). La scorciatoia
   si cambia con «Rileva scorciatoia» (deve avere Ctrl, Alt o Shift più un tasto)
   e «Prova scorciatoia» apre e chiude il launcher come farebbe la scorciatoia.
+- **«Novità» non si aggiorna o dice che GitHub non risponde**: la lista si
+  legge da `novita-cache.json` accanto a `dock.json` e vale 30 minuti; «Aggiorna»
+  forza una nuova richiesta. Senza rete resta l'ultima lista salvata. Se GitHub
+  risponde 403/429 il limite pubblico di richieste è stato raggiunto: basta
+  aspettare, oppure metti `github.token` in `dock.json` (o `GITHUB_TOKEN`).
+  Cancellare `novita-cache.json` a dock chiuso non fa danni: si rigenera.
 - **Altri problemi di launcher o estensioni**: `extensions-cache.json` e
   `launcher-apps.json` accanto a `dock.json` si possono cancellare a dock
   chiusa (si rigenerano); per le estensioni vedi `extensions/README.md`.
@@ -707,6 +728,7 @@ si accende da `Comportamento → Avvio con Windows`.
 | `src/power.rs` | risparmio di RAM e CPU: permessi di uso lungo, rilevamento gioco, priorità |
 | `src/api.rs` | lettura di `dock.json`, client HTTP, polling dei job, traduzione errori |
 | `src/fallback.rs` | NOKK di riserva: client OpenRouter, solo modelli gratuiti (`:free` o `openrouter/free`), chiave protetta con DPAPI su Windows, limite di 30 richieste all'ora, prova chiave, errori senza la chiave |
+| `src/news.rs` | sezione «Novità»: release e commit di `MrFranz2010/nokk-dock` da GitHub, confronto versioni, cache di 30 minuti in `novita-cache.json`, token facoltativo |
 | `build.rs` | scrive il commit git nel binario, per la versione nelle impostazioni |
 
 ## Test
@@ -715,7 +737,10 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Centottantotto test coprono la parte senza interfaccia: comandi in più
+Centonovantotto test coprono la parte senza interfaccia: novità (confronto
+versioni, messaggi «Nuova versione disponibile» e «Sei aggiornato», parsing
+delle risposte di release e commit, cache di 30 minuti, token e richieste a
+GitHub contro un server locale), comandi in più
 (timer e sveglie, conversioni con casi limite, hash con vettori noti e a
 blocchi, UUID v4,
 password e opzioni, JSON, date, giorni della settimana, differenze, timestamp,
