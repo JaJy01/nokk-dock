@@ -206,15 +206,14 @@ pub enum Tab {
 
 impl Tab {
     /// Le schede che si possono accendere e spegnere dalle impostazioni.
-    const WIDGETS: [Tab; 8] = [
+    /// Novità e Ricevuti restano raggiungibili dal launcher, non come schede.
+    const WIDGETS: [Tab; 6] = [
         Tab::Music,
         Tab::Weather,
         Tab::System,
         Tab::Clock,
         Tab::Clipboard,
         Tab::Nokk,
-        Tab::News,
-        Tab::Received,
     ];
 
     fn key(self) -> &'static str {
@@ -267,8 +266,6 @@ impl Tab {
             "clock" => Some(Tab::Clock),
             "clipboard" => Some(Tab::Clipboard),
             "nokk" => Some(Tab::Nokk),
-            "news" => Some(Tab::News),
-            "received" => Some(Tab::Received),
             _ => None,
         }
     }

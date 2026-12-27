@@ -36,6 +36,8 @@ mod voice;
 mod media_windows;
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    crate::native::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--small-window" || arg == "--ask-window") {
         return ask::run();

@@ -45,6 +45,60 @@ mod sys {
 
     pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
+    pub const SHGFI_ICON: u32 = 0x0000_0100;
+    pub const SHGFI_LARGEICON: u32 = 0x0000_0000;
+    pub const DIB_RGB_COLORS: u32 = 0;
+
+    #[repr(C)]
+    pub struct SHFILEINFOW {
+        pub hIcon: *mut core::ffi::c_void,
+        pub iIcon: i32,
+        pub dwAttributes: u32,
+        pub szDisplayName: [u16; 260],
+        pub szTypeName: [u16; 80],
+    }
+
+    #[repr(C)]
+    pub struct ICONINFO {
+        pub fIcon: i32,
+        pub xHotspot: u32,
+        pub yHotspot: u32,
+        pub hbmMask: *mut core::ffi::c_void,
+        pub hbmColor: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    pub struct BITMAP {
+        pub bmType: i32,
+        pub bmWidth: i32,
+        pub bmHeight: i32,
+        pub bmWidthBytes: i32,
+        pub bmPlanes: u16,
+        pub bmBitsPixel: u16,
+        pub bmBits: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    pub struct BITMAPINFOHEADER {
+        pub biSize: u32,
+        pub biWidth: i32,
+        pub biHeight: i32,
+        pub biPlanes: u16,
+        pub biBitCount: u16,
+        pub biCompression: u32,
+        pub biSizeImage: u32,
+        pub biXPelsPerMeter: i32,
+        pub biYPelsPerMeter: i32,
+        pub biClrUsed: u32,
+        pub biClrImportant: u32,
+    }
+
+    #[repr(C)]
+    pub struct BITMAPINFO {
+        pub bmiHeader: BITMAPINFOHEADER,
+        pub bmiColors: [u32; 1],
+    }
+
     #[repr(C)]
     pub struct Point {
         pub x: i32,
@@ -198,6 +252,44 @@ mod sys {
             value: *const c_void,
             size: u32,
         ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        pub fn SHGetFileInfoW(
+            path: *const u16,
+            file_attributes: u32,
+            info: *mut SHFILEINFOW,
+            size: u32,
+            flags: u32,
+        ) -> usize;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn DestroyIcon(icon: *mut c_void) -> i32;
+        pub fn GetIconInfo(icon: *mut c_void, info: *mut ICONINFO) -> i32;
+        pub fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        pub fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
+        pub fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
+        pub fn SelectObject(dc: *mut c_void, object: *mut c_void) -> *mut c_void;
+        pub fn DeleteDC(dc: *mut c_void) -> i32;
+        pub fn SetProcessDpiAwarenessContext(context: *mut core::ffi::c_void) -> i32;
+        pub fn GetDIBits(
+            dc: *mut c_void,
+            bitmap: *mut c_void,
+            start_scan: u32,
+            scan_lines: u32,
+            bits: *mut c_void,
+            info: *mut BITMAPINFO,
+            usage: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        pub fn GetObjectW(object: *mut c_void, size: i32, buffer: *mut c_void) -> i32;
+        pub fn DeleteObject(object: *mut c_void) -> i32;
     }
 }
 
@@ -513,6 +605,18 @@ const BORDER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Toglie cornice, ombra e bordo che il sistema disegna attorno alla finestra.
 #[cfg(windows)]
+/// Rende il processo per-monitor DPI aware, così su Windows 125/150% il testo
+/// e le icone restano netti invece di essere ingranditi dal sistema.
+#[cfg(windows)]
+pub fn enable_dpi_awareness() {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    let ctx = (-4isize) as *mut core::ffi::c_void;
+    unsafe {
+        sys::SetProcessDpiAwarenessContext(ctx);
+    }
+}
+
+#[cfg(windows)]
 pub fn quiet_frame(frame: &mut eframe::Frame) {
     let Some(hwnd) = window_hwnd(frame) else {
         return;
@@ -550,6 +654,140 @@ pub fn quiet_frame(frame: &mut eframe::Frame) {
             sys::SetWindowLongPtrW(hwnd, sys::GWLP_WNDPROC, window_proc as *const () as isize);
         PREVIOUS.store(previous, Ordering::Relaxed);
         INSTALLED_FOR.store(hwnd as isize, Ordering::Relaxed);
+    }
+}
+
+/// Estrae l'icona di un file (.lnk o .exe) su Windows e la salva come PNG in
+/// `icons_dir`. Restituisce il percorso del PNG, oppure `None` se non riesce.
+#[cfg(windows)]
+pub fn extract_app_icon(path: &str, icons_dir: &std::path::Path) -> Option<String> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let _ = std::fs::create_dir_all(icons_dir);
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    let hash = hasher.finish();
+    let icon_path = icons_dir.join(format!("{hash:x}.png"));
+    if icon_path.exists() {
+        return Some(icon_path.to_string_lossy().to_string());
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = sys::SHFILEINFOW {
+        hIcon: std::ptr::null_mut(),
+        iIcon: 0,
+        dwAttributes: 0,
+        szDisplayName: [0; 260],
+        szTypeName: [0; 80],
+    };
+    let ret = unsafe {
+        sys::SHGetFileInfoW(
+            wide.as_ptr(),
+            0,
+            &mut info,
+            core::mem::size_of::<sys::SHFILEINFOW>() as u32,
+            sys::SHGFI_ICON | sys::SHGFI_LARGEICON,
+        )
+    };
+    if ret == 0 || info.hIcon.is_null() {
+        return None;
+    }
+    let png = hicon_to_png(info.hIcon);
+    unsafe {
+        sys::DestroyIcon(info.hIcon);
+    }
+    let png = png?;
+    std::fs::write(&icon_path, png).ok()?;
+    Some(icon_path.to_string_lossy().to_string())
+}
+
+#[cfg(windows)]
+fn hicon_to_png(hicon: *mut core::ffi::c_void) -> Option<Vec<u8>> {
+    unsafe {
+        let mut icon_info = sys::ICONINFO {
+            fIcon: 0,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: std::ptr::null_mut(),
+            hbmColor: std::ptr::null_mut(),
+        };
+        if sys::GetIconInfo(hicon, &mut icon_info) == 0 {
+            return None;
+        }
+        let color = icon_info.hbmColor;
+        if color.is_null() {
+            sys::DeleteObject(icon_info.hbmMask);
+            return None;
+        }
+        let mut bitmap = sys::BITMAP {
+            bmType: 0,
+            bmWidth: 0,
+            bmHeight: 0,
+            bmWidthBytes: 0,
+            bmPlanes: 0,
+            bmBitsPixel: 0,
+            bmBits: std::ptr::null_mut(),
+        };
+        if sys::GetObjectW(color, core::mem::size_of::<sys::BITMAP>() as i32, &mut bitmap as *mut _ as *mut core::ffi::c_void)
+            == 0
+        {
+            sys::DeleteObject(color);
+            sys::DeleteObject(icon_info.hbmMask);
+            return None;
+        }
+        let width = bitmap.bmWidth;
+        let height = bitmap.bmHeight;
+        if width <= 0 || height <= 0 {
+            sys::DeleteObject(color);
+            sys::DeleteObject(icon_info.hbmMask);
+            return None;
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut bmi = sys::BITMAPINFO {
+            bmiHeader: sys::BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<sys::BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [0],
+        };
+        let hdc = sys::GetDC(std::ptr::null_mut());
+        let mem_dc = sys::CreateCompatibleDC(hdc);
+        let old = sys::SelectObject(mem_dc, color);
+        let lines = sys::GetDIBits(
+            mem_dc,
+            color,
+            0,
+            height as u32,
+            pixels.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut bmi,
+            sys::DIB_RGB_COLORS,
+        );
+        sys::SelectObject(mem_dc, old);
+        sys::DeleteDC(mem_dc);
+        sys::ReleaseDC(std::ptr::null_mut(), hdc);
+        sys::DeleteObject(color);
+        sys::DeleteObject(icon_info.hbmMask);
+        if lines == 0 {
+            return None;
+        }
+        // BGRA -> RGBA
+        for chunk in pixels.chunks_mut(4) {
+            chunk.swap(0, 2);
+        }
+        let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
+        let mut out = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+        Some(out)
     }
 }
 
@@ -1152,6 +1390,10 @@ pub fn stop_tray() {}
 /// Niente da ritoccare: gli altri sistemi non disegnano una cornice propria.
 #[cfg(not(windows))]
 pub fn quiet_frame(_frame: &mut eframe::Frame) {}
+
+/// Rende il processo per-monitor DPI aware, così su Windows 125/150% il testo
+/// e le icone restano netti invece di essere ingranditi dal sistema.
+pub fn enable_dpi_awareness() {}
 
 /// La finestra strumento esiste solo su Windows.
 #[cfg(not(windows))]

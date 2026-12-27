@@ -22,10 +22,10 @@ use crate::tools::{self, Reminder, ReminderSpec};
 
 pub const SECTION: &str = "launcher";
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
-pub const DEFAULT_WIDTH: f32 = 720.0;
+pub const DEFAULT_WIDTH: f32 = 800.0;
 pub const MIN_WIDTH: f32 = 520.0;
 pub const MAX_WIDTH: f32 = 980.0;
-pub const WINDOW_HEIGHT: f32 = 520.0;
+pub const WINDOW_HEIGHT: f32 = 580.0;
 pub const MAX_RESULTS: usize = 12;
 pub const RECENT_LIMIT: usize = 12;
 
@@ -973,10 +973,11 @@ pub struct AppEntry {
     pub name: String,
     pub path: String,
     pub folder: String,
+    pub icon_path: Option<String>,
 }
 
 fn app_to_json(app: &AppEntry) -> Value {
-    json!({"name": app.name, "path": app.path, "folder": app.folder})
+    json!({"name": app.name, "path": app.path, "folder": app.folder, "icon": app.icon_path})
 }
 
 fn app_from_json(value: &Value) -> Option<AppEntry> {
@@ -995,10 +996,17 @@ fn app_from_json(value: &Value) -> Option<AppEntry> {
                 .map(|parent| parent.to_string_lossy().to_string())
                 .unwrap_or_default()
         });
+    let icon_path = value
+        .get("icon")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     Some(AppEntry {
         name: name.to_owned(),
         path: path.to_owned(),
         folder,
+        icon_path,
     })
 }
 
@@ -1056,9 +1064,15 @@ pub fn start_menu_dirs() -> Vec<PathBuf> {
 /// Legge tutte le scorciatoie `.lnk` sotto le cartelle indicate, in ordine di
 /// nome e senza doppioni (vince la prima cartella, cioè quella dell'utente).
 pub fn scan_apps(dirs: &[PathBuf]) -> Vec<AppEntry> {
+    scan_apps_with_icons(dirs, None)
+}
+
+/// Come `scan_apps`, ma estrae anche l'icona di ogni app (su Windows) e la
+/// salva in `icons_dir`, scrivendone il percorso in `AppEntry.icon_path`.
+pub fn scan_apps_with_icons(dirs: &[PathBuf], icons_dir: Option<&Path>) -> Vec<AppEntry> {
     let mut found: Vec<AppEntry> = Vec::new();
     for dir in dirs {
-        walk_apps(dir, &mut found);
+        walk_apps(dir, &mut found, icons_dir);
     }
     found.sort_by(|a, b| {
         a.name
@@ -1078,14 +1092,14 @@ pub fn scan_apps(dirs: &[PathBuf]) -> Vec<AppEntry> {
     unique
 }
 
-fn walk_apps(dir: &Path, out: &mut Vec<AppEntry>) {
+fn walk_apps(dir: &Path, out: &mut Vec<AppEntry>, icons_dir: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk_apps(&path, out);
+            walk_apps(&path, out, icons_dir);
             continue;
         }
         let is_lnk = path
@@ -1106,10 +1120,16 @@ fn walk_apps(dir: &Path, out: &mut Vec<AppEntry>) {
             .parent()
             .map(|parent| parent.to_string_lossy().to_string())
             .unwrap_or_default();
+        let full_path = path.to_string_lossy().to_string();
+        #[cfg(windows)]
+        let icon_path = icons_dir.and_then(|dir| crate::native::extract_app_icon(&full_path, dir));
+        #[cfg(not(windows))]
+        let icon_path: Option<String> = None;
         out.push(AppEntry {
             name: name.to_owned(),
-            path: path.to_string_lossy().to_string(),
+            path: full_path,
             folder,
+            icon_path,
         });
     }
 }
@@ -2279,6 +2299,14 @@ pub fn build_results_full(
             categories.push(item.category.clone());
         }
     }
+    // Quando si cerca qualcosa, le app vengono prima di NOKK e Novità.
+    if !raw.is_empty() {
+        categories.sort_by_key(|category| match category.as_str() {
+            "Applicazioni" => 0usize,
+            "NOKK" => 2usize,
+            _ => 1usize,
+        });
+    }
     let mut grouped: Vec<ResultItem> = Vec::with_capacity(items.len());
     for category in &categories {
         for item in &items {
@@ -3156,6 +3184,7 @@ struct LauncherApp {
     selected: usize,
     apps: Vec<AppEntry>,
     apps_rx: Option<Receiver<Vec<AppEntry>>>,
+    icon_textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     extensions: Vec<Extension>,
     extensions_dir: PathBuf,
     extensions_cache: PathBuf,
@@ -3213,9 +3242,10 @@ impl LauncherApp {
         });
         let cache = apps_cache_path(&config_path);
         let apps = load_apps_cache(&cache);
+        let icons_dir = config_path.with_file_name("launcher-icons");
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let scanned = scan_apps(&start_menu_dirs());
+            let scanned = scan_apps_with_icons(&start_menu_dirs(), Some(&icons_dir));
             let _ = tx.send(scanned);
         });
         let clipboard = read_clipboard();
@@ -3253,6 +3283,7 @@ impl LauncherApp {
             selected: 0,
             apps,
             apps_rx: Some(rx),
+            icon_textures: std::collections::HashMap::new(),
             extensions,
             extensions_dir,
             extensions_cache,
@@ -3348,6 +3379,27 @@ impl LauncherApp {
             .map(panel_actions)
             .unwrap_or_default();
         self.panel_selected = self.panel_selected.min(self.actions.len().saturating_sub(1));
+    }
+
+    fn app_icon_texture(&mut self, ctx: &egui::Context, app_path: &str) -> Option<egui::TextureHandle> {
+        if let Some(cached) = self.icon_textures.get(app_path) {
+            return cached.clone();
+        }
+        let loaded = self
+            .apps
+            .iter()
+            .find(|app| app.path == app_path)
+            .and_then(|app| app.icon_path.as_deref())
+            .and_then(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                let image = image::load_from_memory(&bytes).ok()?;
+                let rgba = image.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                Some(ctx.load_texture(path, color_image, egui::TextureOptions::LINEAR))
+            });
+        self.icon_textures.insert(app_path.to_owned(), loaded.clone());
+        loaded
     }
 
     fn open_panel(&mut self) {
@@ -4061,6 +4113,7 @@ fn draw_row(
     subtitle: &str,
     title_hits: &[usize],
     subtitle_hits: &[usize],
+    icon_texture: Option<&egui::TextureHandle>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), egui::Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
@@ -4090,13 +4143,23 @@ fn draw_row(
             palette.soft
         },
     );
-    painter.text(
-        tile.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(11.0),
-        if selected { palette.accent } else { palette.text },
-    );
+    if let Some(texture) = icon_texture {
+        let image_rect = tile.shrink(3.0);
+        painter.image(
+            texture.id(),
+            image_rect,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            tile.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(11.0),
+            if selected { palette.accent } else { palette.text },
+        );
+    }
     let title_x = rect.left() + 48.0;
     paint_rich(
         &painter,
@@ -4342,6 +4405,7 @@ impl LauncherApp {
                             &entry.subtitle,
                             &[],
                             &[],
+                            None,
                         );
                         if row.clicked() {
                             clicked_action = Some(index);
@@ -4350,6 +4414,16 @@ impl LauncherApp {
                 });
         } else {
             let results = self.results.clone();
+            let app_textures: Vec<Option<egui::TextureHandle>> = results
+                .iter()
+                .map(|item| {
+                    if item.id.starts_with("app:") {
+                        self.app_icon_texture(ctx, &item.id[4..])
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let palette_ref = &palette;
             let selected = self.selected;
             let mut scroll_to = self.scroll_to_selected;
@@ -4397,6 +4471,7 @@ impl LauncherApp {
                             &item.subtitle,
                             &item.title_hits,
                             &item.subtitle_hits,
+                            app_textures[index].as_ref(),
                         );
                         if index == selected && scroll_to {
                             ui.scroll_to_rect(row.rect, Some(egui::Align::Center));
@@ -4458,8 +4533,10 @@ impl eframe::App for LauncherApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Anche il launcher sta senza cornice né ombra di sistema.
+        crate::native::quiet_frame(frame);
         self.tick(&ctx);
         self.draw(ui, &ctx);
     }
@@ -4552,16 +4629,19 @@ mod tests {
                 name: "Blocco note".to_owned(),
                 path: "C:\\Start\\Blocco note.lnk".to_owned(),
                 folder: "C:\\Start".to_owned(),
+                icon_path: None,
             },
             AppEntry {
                 name: "Calcolatrice".to_owned(),
                 path: "C:\\Start\\Calcolatrice.lnk".to_owned(),
                 folder: "C:\\Start".to_owned(),
+                icon_path: None,
             },
             AppEntry {
                 name: "Google Chrome".to_owned(),
                 path: "C:\\Start\\Chrome.lnk".to_owned(),
                 folder: "C:\\Start".to_owned(),
+                icon_path: None,
             },
         ]
     }
@@ -5284,12 +5364,14 @@ mod tests {
                 name: format!("Programma {index}"),
                 path: format!("C:\\Programmi\\Programma{index}.lnk"),
                 folder: "C:\\Programmi".to_owned(),
+                icon_path: None,
             })
             .collect();
         apps.push(AppEntry {
             name: "Terminale".to_owned(),
             path: "C:\\Windows\\terminal.lnk".to_owned(),
             folder: "C:\\Windows".to_owned(),
+            icon_path: None,
         });
         let started = Instant::now();
         let results = build_results("term", &json!({}), &apps, None);
