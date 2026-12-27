@@ -503,6 +503,65 @@ fn wait_job(
     ))
 }
 
+/// Manda un file o del testo a un contatto NOKK tramite il server.
+///
+/// `kind` è "text" o "file". Con `kind = "file"` legge il file indicato da
+/// `file_path`, lo codifica in base64 e lo manda come allegato. Restituisce
+/// il messaggio di esito del server, oppure un errore leggibile.
+pub fn send_transfer(
+    config: &ApiConfig,
+    recipient: &str,
+    kind: &str,
+    text: &str,
+    file_path: Option<&str>,
+) -> Result<String, String> {
+    if !config.configured() {
+        return Err("Server NOKK non configurato: imposta base_url e api_key in dock.json.".to_owned());
+    }
+    let recipient = recipient.trim();
+    if recipient.is_empty() {
+        return Err("Scegli un destinatario.".to_owned());
+    }
+    let mut payload = serde_json::json!({
+        "to": recipient,
+        "kind": kind,
+        "text": text.trim(),
+    });
+    if kind == "file" {
+        let path = file_path
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "Scegli un file da inviare.".to_owned())?;
+        let bytes = std::fs::read(path).map_err(|error| format!("File non leggibile ({error})."))?;
+        if bytes.is_empty() {
+            return Err("Il file è vuoto.".to_owned());
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_owned());
+        payload["file_name"] = serde_json::Value::String(name.clone());
+        payload["mime_type"] = serde_json::Value::String(mime_for(&name).to_owned());
+        payload["file_data"] = serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        );
+    }
+    let url = format!("{}/api/v1/transfer", config.base_url);
+    let (status, body) = call(&agent(config.timeout), "POST", &url, &config.api_key, Some(&payload))?;
+    if status >= 400 {
+        return Err(error_message(status, &body));
+    }
+    let message = body
+        .get("message")
+        .or_else(|| body.get("status"))
+        .or_else(|| body.get("reply"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Inviato.");
+    Ok(message.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +790,35 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0]["content"], "prima");
         assert_eq!(messages[2]["content"], "adesso");
+    }
+
+    #[test]
+    fn send_transfer_requires_configuration() {
+        let config = ApiConfig::default();
+        let error = send_transfer(&config, "Jennifer", "text", "ciao", None).unwrap_err();
+        assert!(error.contains("non configurato"), "{error}");
+    }
+
+    #[test]
+    fn send_transfer_requires_recipient() {
+        let config = ApiConfig {
+            base_url: "http://127.0.0.1:8000".to_owned(),
+            api_key: "k".to_owned(),
+            ..ApiConfig::default()
+        };
+        let error = send_transfer(&config, "  ", "text", "ciao", None).unwrap_err();
+        assert!(error.contains("destinatario"), "{error}");
+    }
+
+    #[test]
+    fn send_transfer_requires_a_file() {
+        let config = ApiConfig {
+            base_url: "http://127.0.0.1:8000".to_owned(),
+            api_key: "k".to_owned(),
+            ..ApiConfig::default()
+        };
+        let error = send_transfer(&config, "Jennifer", "file", "", None).unwrap_err();
+        assert!(error.contains("file"), "{error}");
     }
 
     fn assert_eq_str(left: &str, right: &str) {

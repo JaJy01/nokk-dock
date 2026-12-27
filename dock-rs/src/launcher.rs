@@ -1409,6 +1409,8 @@ pub enum CmdAction {
     ReceivedList,
     /// Segna come lette tutte le voci ricevute.
     ReceivedMarkRead,
+    /// Apre la finestra per inviare file o testo a un contatto NOKK.
+    SendFile,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1807,6 +1809,23 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             "condivisi",
         ]),
         action: CmdAction::ReceivedList,
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "send-file".to_owned(),
+        title: "Invia file".to_owned(),
+        subtitle: "Manda un file o del testo a un contatto NOKK (server online)".to_owned(),
+        icon: "IF".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&[
+            "invia", "file", "manda", "mandare", "testo", "messaggio",
+            "contatto", "nokk", "transfer", "condividi", "spedisci",
+        ]),
+        action: CmdAction::SendFile,
         secondary: Vec::new(),
         copy: None,
         folder: None,
@@ -3132,6 +3151,9 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
         CmdAction::ReceivedMarkRead => ExecOutcome::Stay(
             "«Segna come letti» si usa nell'elenco Ricevuti.".to_owned(),
         ),
+        CmdAction::SendFile => ExecOutcome::Stay(
+            "Apri «Invia file» per mandare un file o del testo a un contatto NOKK.".to_owned(),
+        ),
     }
 }
 
@@ -3209,6 +3231,17 @@ struct LauncherApp {
     received_path: PathBuf,
     received_seen_path: PathBuf,
     received_unread: Vec<String>,
+    /// Stato della finestra «Invia file».
+    send_contacts: Vec<String>,
+    send_recipient: String,
+    send_mode: usize,
+    send_text: String,
+    send_file: String,
+    send_status: String,
+    send_error: bool,
+    send_sending: bool,
+    send_rx: Option<Receiver<Result<String, String>>>,
+    send_pick_rx: Option<Receiver<Option<String>>>,
     panel: bool,
     panel_selected: usize,
     actions: Vec<PanelAction>,
@@ -3305,6 +3338,16 @@ impl LauncherApp {
             received_path,
             received_seen_path,
             received_unread,
+            send_contacts: vec!["Jennifer".to_owned()],
+            send_recipient: "Jennifer".to_owned(),
+            send_mode: 0,
+            send_text: String::new(),
+            send_file: String::new(),
+            send_status: String::new(),
+            send_error: false,
+            send_sending: false,
+            send_rx: None,
+            send_pick_rx: None,
             panel: false,
             panel_selected: 0,
             actions: Vec::new(),
@@ -3575,6 +3618,30 @@ impl LauncherApp {
         ctx.request_repaint();
     }
 
+    fn open_send(&mut self, ctx: &egui::Context) {
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "sendfile");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Invia file".to_owned(),
+                extension_id: "sendfile".to_owned(),
+                command: "send-file".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        self.notice = None;
+        self.notice_warn = false;
+        ctx.request_repaint();
+    }
+
     /// Apre l'elenco «Novità»: mostra subito la cache e aggiorna da GitHub se
     /// è vecchia (o se lo chiede «Aggiorna»).
     fn open_news(&mut self, ctx: &egui::Context, force: bool) {
@@ -3694,6 +3761,10 @@ impl LauncherApp {
     ) {
         if matches!(action, CmdAction::ReceivedList) {
             self.open_received(ctx);
+            return;
+        }
+        if matches!(action, CmdAction::SendFile) {
+            self.open_send(ctx);
             return;
         }
         if matches!(action, CmdAction::ReceivedMarkRead) {
@@ -4412,6 +4483,129 @@ impl LauncherApp {
                         }
                     }
                 });
+        } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "sendfile") {
+            // Polling degli esiti dei thread (scelta file e invio).
+            if let Some(rx) = &self.send_pick_rx {
+                if let Ok(picked) = rx.try_recv() {
+                    if let Some(path) = picked {
+                        self.send_file = path;
+                    }
+                    self.send_pick_rx = None;
+                }
+            }
+            if let Some(rx) = &self.send_rx {
+                if let Ok(result) = rx.try_recv() {
+                    self.send_sending = false;
+                    match result {
+                        Ok(message) => {
+                            self.send_status = message;
+                            self.send_error = false;
+                        }
+                        Err(error) => {
+                            self.send_status = error;
+                            self.send_error = true;
+                        }
+                    }
+                    self.send_rx = None;
+                }
+            }
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            body_ui.set_clip_rect(body);
+            body_ui.add_space(6.0);
+            body_ui.label(egui::RichText::new("Destinatario").size(11.0).color(palette.muted));
+            egui::ComboBox::from_id_salt("send-recipient")
+                .selected_text(self.send_recipient.clone())
+                .show_ui(&mut body_ui, |ui| {
+                    for contact in self.send_contacts.clone() {
+                        ui.selectable_value(&mut self.send_recipient, contact.clone(), contact);
+                    }
+                });
+            body_ui.add_space(8.0);
+            body_ui.label(egui::RichText::new("Cosa inviare").size(11.0).color(palette.muted));
+            body_ui.horizontal(|ui| {
+                ui.radio_value(&mut self.send_mode, 0, "Testo");
+                ui.radio_value(&mut self.send_mode, 1, "File");
+            });
+            body_ui.add_space(8.0);
+            if self.send_mode == 0 {
+                body_ui.add(
+                    egui::TextEdit::multiline(&mut self.send_text)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY),
+                );
+            } else {
+                body_ui.horizontal(|ui| {
+                    let label = if self.send_file.is_empty() {
+                        "Nessun file scelto".to_owned()
+                    } else {
+                        self.send_file.clone()
+                    };
+                    ui.label(egui::RichText::new(label).size(11.0));
+                    if ui.button("Scegli file").clicked() && !self.send_sending && self.send_pick_rx.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        self.send_pick_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::native::pick_file());
+                        });
+                    }
+                });
+            }
+            body_ui.add_space(8.0);
+            if !self.send_status.is_empty() {
+                let color = if self.send_error {
+                    egui::Color32::from_rgb(220, 90, 90)
+                } else {
+                    egui::Color32::from_rgb(90, 200, 120)
+                };
+                body_ui.colored_label(color, &self.send_status);
+                body_ui.add_space(4.0);
+            }
+            let can_send = !self.send_sending
+                && self.send_pick_rx.is_none()
+                && if self.send_mode == 0 {
+                    !self.send_text.trim().is_empty()
+                } else {
+                    !self.send_file.trim().is_empty()
+                };
+            let button_text = if self.send_sending { "Invio…" } else { "Invia" };
+            if body_ui.add_enabled(can_send, egui::Button::new(button_text)).clicked() {
+                let config = crate::api::ApiConfig::from_value(&self.root);
+                let recipient = self.send_recipient.clone();
+                let kind = if self.send_mode == 0 { "text" } else { "file" };
+                let text = self.send_text.clone();
+                let file = if self.send_mode == 1 {
+                    Some(self.send_file.clone())
+                } else {
+                    None
+                };
+                let (tx, rx) = mpsc::channel();
+                self.send_rx = Some(rx);
+                self.send_sending = true;
+                self.send_status = "Invio in corso…".to_owned();
+                self.send_error = false;
+                std::thread::spawn(move || {
+                    let result = crate::api::send_transfer(
+                        &config,
+                        &recipient,
+                        kind,
+                        &text,
+                        file.as_deref(),
+                    );
+                    let _ = tx.send(result);
+                });
+            }
+            body_ui.add_space(4.0);
+            body_ui.label(
+                egui::RichText::new(
+                    "Serve il server NOKK online. Se è offline il testo resta qui e puoi riprovare.",
+                )
+                .size(10.0)
+                .color(palette.muted),
+            );
         } else {
             let results = self.results.clone();
             let app_textures: Vec<Option<egui::TextureHandle>> = results

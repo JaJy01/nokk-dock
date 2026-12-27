@@ -1452,6 +1452,35 @@ pub fn small_initial_position(
 #[cfg(not(windows))]
 pub fn spawn_launcher_hotkey() {}
 
+/// Apre il selettore file nativo di Windows e restituisce il percorso scelto.
+#[cfg(windows)]
+pub fn pick_file() -> Option<String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = "Scegli un file da inviare"
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $dlg.FileName
+}
+"#;
+    match powershell(script) {
+        Ok(output) => {
+            let path = output.trim();
+            if path.is_empty() {
+                None
+            } else {
+                Some(path.to_owned())
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_file() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
