@@ -603,8 +603,6 @@ static BORDER_OFF: std::sync::Mutex<Option<(isize, std::time::Instant)>> =
 #[cfg(windows)]
 const BORDER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Toglie cornice, ombra e bordo che il sistema disegna attorno alla finestra.
-#[cfg(windows)]
 /// Rende il processo per-monitor DPI aware, così su Windows 125/150% il testo
 /// e le icone restano netti invece di essere ingranditi dal sistema.
 #[cfg(windows)]
@@ -616,6 +614,7 @@ pub fn enable_dpi_awareness() {
     }
 }
 
+/// Toglie cornice, ombra e bordo che il sistema disegna attorno alla finestra.
 #[cfg(windows)]
 pub fn quiet_frame(frame: &mut eframe::Frame) {
     let Some(hwnd) = window_hwnd(frame) else {
