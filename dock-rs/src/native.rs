@@ -159,6 +159,7 @@ mod sys {
         ) -> isize;
         pub fn IsZoomed(hwnd: *mut c_void) -> i32;
         pub fn GetForegroundWindow() -> *mut c_void;
+        pub fn GetClassNameW(hwnd: *mut c_void, class_name: *mut u16, max_count: i32) -> i32;
         pub fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
         pub fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
         pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
@@ -979,6 +980,31 @@ pub fn set_process_low_priority(low: bool) {
 
 #[cfg(not(windows))]
 pub fn set_process_low_priority(_low: bool) {}
+
+/// Vero quando la finestra in primo piano è un browser basato su Chromium
+/// (Chrome, Edge, Vivaldi, Brave, Opera…): la dock si fa piccola per lasciare
+/// libere le schede in cima allo schermo.
+#[cfg(windows)]
+pub fn browser_active() -> bool {
+    unsafe {
+        let foreground = sys::GetForegroundWindow();
+        if foreground.is_null() || foreground as isize == OWN_HWND.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut class = [0u16; 256];
+        let len = sys::GetClassNameW(foreground, class.as_mut_ptr(), 256);
+        if len <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&class[..len as usize]);
+        name == "Chrome_WidgetWin_1"
+    }
+}
+
+#[cfg(not(windows))]
+pub fn browser_active() -> bool {
+    false
+}
 
 /// Vero quando la finestra in primo piano occupa tutto lo schermo: la barra in
 /// quel caso si ritira (se `layout.auto_hide` è acceso).

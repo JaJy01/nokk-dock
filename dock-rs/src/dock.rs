@@ -98,6 +98,8 @@ struct Layout {
     top_gap: f32,
     /// Si ritira quando un'altra finestra occupa tutto lo schermo.
     auto_hide: bool,
+    /// Si riduce quando la finestra in primo piano è un browser.
+    browser_hide: bool,
     /// Forma a notch: la barra nasce dal bordo dello schermo, con gli angoli
     /// in alto squadrati, invece di restare una pillola staccata.
     notch: bool,
@@ -112,6 +114,7 @@ impl Default for Layout {
             margin: DEFAULT_MARGIN,
             top_gap: 0.0,
             auto_hide: false,
+            browser_hide: true,
             notch: false,
         }
     }
@@ -183,6 +186,7 @@ impl Layout {
             margin: read("margin", DEFAULT_MARGIN, 0.0, 24.0),
             top_gap: read("top_gap", 0.0, 0.0, 64.0),
             auto_hide: read_bool("auto_hide", false),
+            browser_hide: read_bool("browser_hide", true),
             notch: read_bool("notch", false),
         }
     }
@@ -3164,6 +3168,21 @@ impl Dock {
                         }
                     }
                 });
+                // Su Windows: con un browser in primo piano la dock si fa piccola.
+                if cfg!(windows) {
+                    let on = self.layout.browser_hide;
+                    let label = if on {
+                        "Nascondi con il browser: sì"
+                    } else {
+                        "Nascondi con il browser: no"
+                    };
+                    if chip(ui, label, on, &palette) {
+                        section(&mut self.root, "layout")["browser_hide"] =
+                            serde_json::json!(!on);
+                        self.layout = Layout::from_config(&self.root);
+                        self.save();
+                    }
+                }
                 if cfg!(windows) {
                     let on = self.autostart == Some(true);
                     let label = if on {
@@ -3437,11 +3456,14 @@ impl eframe::App for Dock {
         // L'orologio deve avanzare anche senza eventi; mentre suona la musica
         // nella scheda aperta si disegna spesso, così la barra dei tempi scorre.
         let live = self.target_open && self.tab == Tab::Music && self.snapshot.music.playing();
-        ctx.request_repaint_after(if live {
-            Duration::from_millis(100)
+        let repaint_ms = if live {
+            100
+        } else if self.layout.browser_hide {
+            300
         } else {
-            Duration::from_millis(1000)
-        });
+            1000
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         // Esito del controllo aggiornamenti, appena il thread risponde.
         let mut update = None;
@@ -3551,6 +3573,14 @@ impl eframe::App for Dock {
             && crate::native::fullscreen_active();
         if hidden != self.hidden {
             self.hidden = hidden;
+            ctx.request_repaint();
+        }
+
+        // Con un browser in primo piano la dock si fa piccola: le schede del
+        // browser restano libere. Si riapre portandoci il mouse sopra.
+        let browser = self.layout.browser_hide && crate::native::browser_active();
+        if browser && self.target_open {
+            self.set_target(false);
             ctx.request_repaint();
         }
 
