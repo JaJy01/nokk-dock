@@ -31,6 +31,7 @@ mod news;
 mod received;
 mod power;
 mod small;
+mod tasks;
 mod voice;
 
 /// Su Windows i controlli media passano da PowerShell e WinRT.

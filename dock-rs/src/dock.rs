@@ -540,6 +540,12 @@ pub enum CalendarViewMode {
     Day,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PomodoroPhase {
+    Work,
+    Break,
+}
+
 pub struct Dock {
     palette: Palette,
     snapshot: Snapshot,
@@ -614,6 +620,21 @@ pub struct Dock {
     notified_events: std::collections::HashSet<String>,
     /// Avviso a comparsa per un evento imminente.
     event_toast: Option<ReceivedToast>,
+    /// Campo nuova task.
+    new_task_title: String,
+    new_task_time: String,
+    /// Task locali.
+    tasks: Vec<crate::tasks::Task>,
+    tasks_path: PathBuf,
+    tasks_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::tasks::Task>, String>>>,
+    tasks_last_sync: Option<Instant>,
+    /// Pomodoro.
+    pomodoro_task: Option<String>,
+    pomodoro_phase: PomodoroPhase,
+    pomodoro_deadline: Option<Instant>,
+    pomodoro_running: bool,
+    pomodoro_work_min: u32,
+    pomodoro_break_min: u32,
     /// Note, link e file mandati da altri utenti NOKK (`ricevuti.json`).
     received: Vec<crate::received::ReceivedItem>,
     received_path: PathBuf,
@@ -801,6 +822,26 @@ impl Dock {
             event_form_status: None,
             notified_events: std::collections::HashSet::new(),
             event_toast: None,
+            new_task_title: String::new(),
+            new_task_time: String::new(),
+            tasks: crate::tasks::load_local(&config_path.with_file_name("tasks.json")),
+            tasks_path: config_path.with_file_name("tasks.json"),
+            tasks_rx: None,
+            tasks_last_sync: None,
+            pomodoro_task: None,
+            pomodoro_phase: PomodoroPhase::Work,
+            pomodoro_deadline: None,
+            pomodoro_running: false,
+            pomodoro_work_min: root
+                .get("pomodoro")
+                .and_then(|p| p.get("work_minutes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(25) as u32,
+            pomodoro_break_min: root
+                .get("pomodoro")
+                .and_then(|p| p.get("break_minutes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(5) as u32,
             received,
             received_path,
             received_seen_path,
@@ -1102,6 +1143,25 @@ impl Dock {
 
     /// Riga che riassume la scheda scelta, per la pillola chiusa.
     fn compact_line(&self) -> String {
+        if self.pomodoro_running {
+            if let Some(deadline) = self.pomodoro_deadline {
+                let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let m = secs / 60;
+                let s = secs % 60;
+                let name = self
+                    .pomodoro_task
+                    .as_ref()
+                    .and_then(|id| self.tasks.iter().find(|t| t.id == *id))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "Pomodoro".to_owned());
+                let phase = if self.pomodoro_phase == PomodoroPhase::Work {
+                    "lavoro"
+                } else {
+                    "pausa"
+                };
+                return format!("{} {:02}:{:02} · {}", phase, m, s, name);
+            }
+        }
         // Prossimo evento imminente: ha la precedenza nella pillola.
         if let Some((dt, event)) = self.next_upcoming_event() {
             let now = chrono::Local::now().naive_local();
@@ -1835,7 +1895,21 @@ impl Dock {
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(text).size(12.0).color(palette.text));
+                    ui.label(RichText::new(&text).size(12.0).color(palette.text));
+                    if chip(ui, "→ Task", false, &palette) {
+                        let task = crate::tasks::note_to_task(entry);
+                        let config = crate::api::ApiConfig::from_value(&self.root);
+                        if config.configured() {
+                            if let Ok(created) = crate::tasks::create_task(&config, &task) {
+                                self.tasks.push(created);
+                            } else {
+                                self.tasks.push(task);
+                            }
+                        } else {
+                            self.tasks.push(task);
+                        }
+                        crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                    }
                 });
         }
     }
@@ -2073,6 +2147,19 @@ impl Dock {
             .unwrap_or_default()
             .to_owned();
         self.local_events = crate::calendar::load_local_events(&self.local_events_path);
+        self.tasks = crate::tasks::load_local(&self.tasks_path);
+        self.pomodoro_work_min = self
+            .root
+            .get("pomodoro")
+            .and_then(|p| p.get("work_minutes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(25) as u32;
+        self.pomodoro_break_min = self
+            .root
+            .get("pomodoro")
+            .and_then(|p| p.get("break_minutes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(5) as u32;
         self.city = WeatherSettings::from_value(&self.root).city.clone();
         self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
         let fallback = crate::fallback::FallbackConfig::from_value(&self.root);
@@ -2833,6 +2920,63 @@ impl Dock {
         ctx.request_repaint();
     }
 
+    fn refresh_tasks(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = None;
+        let mut drop = false;
+        if let Some(rx) = &self.tasks_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.tasks_rx = None;
+        }
+        if let Some(result) = got {
+            self.tasks_rx = None;
+            match result {
+                Ok(tasks) => {
+                    self.tasks = tasks;
+                    crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                }
+                Err(_) => {
+                    // offline: tiene le locali
+                }
+            }
+            self.tasks_last_sync = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        if self.tasks_rx.is_some() {
+            return;
+        }
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        if !config.configured() {
+            return;
+        }
+        if !force
+            && self
+                .tasks_last_sync
+                .map(|at| at.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let local = self.tasks.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tasks_rx = Some(rx);
+        std::thread::spawn(move || {
+            // Prova sync; se fallisce, restituisce le locali.
+            let result = match crate::tasks::sync(&config, &local) {
+                Ok(merged) => Ok(merged),
+                Err(_) => Err("offline".to_owned()),
+            };
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
     fn page_calendar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.refresh_calendar(ctx, false);
         let palette = self.palette.clone();
@@ -3094,13 +3238,144 @@ impl Dock {
                                 }
                             }
                         }
-                        // Predisposizione per le task (arriveranno dopo).
+                        // Task del giorno scelto.
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Task: prossimamente")
-                                .size(9.0)
+                            RichText::new("Task")
+                                .size(10.0)
                                 .color(palette.muted),
                         );
+                        let selected = self.calendar_selected;
+                        let mut tasks_today: Vec<crate::tasks::Task> =
+                            crate::tasks::tasks_for_day(&self.tasks, selected);
+                        // Task senza scadenza.
+                        let unscheduled: Vec<crate::tasks::Task> = self
+                            .tasks
+                            .iter()
+                            .filter(|t| t.due.is_none())
+                            .cloned()
+                            .collect();
+                        let mut to_toggle: Option<String> = None;
+                        let mut to_delete: Option<String> = None;
+                        let mut to_pomodoro: Option<String> = None;
+                        for task in &tasks_today {
+                            ui.horizontal(|ui| {
+                                let mut done = task.done;
+                                if ui.checkbox(&mut done, "").changed() {
+                                    to_toggle = Some(task.id.clone());
+                                }
+                                let color = match task.priority {
+                                    2 => palette.accent,
+                                    0 => palette.muted,
+                                    _ => palette.text,
+                                };
+                                let title = if task.done {
+                                    RichText::new(&task.title).size(10.5).color(palette.muted).strikethrough()
+                                } else {
+                                    RichText::new(&task.title).size(10.5).color(color)
+                                };
+                                ui.label(title);
+                                if ui.small_button("⏱").clicked() {
+                                    to_pomodoro = Some(task.id.clone());
+                                }
+                                if ui.small_button("×").clicked() {
+                                    to_delete = Some(task.id.clone());
+                                }
+                            });
+                        }
+                        if !unscheduled.is_empty() {
+                            ui.label(RichText::new("Senza scadenza").size(9.0).color(palette.muted));
+                            for task in &unscheduled {
+                                ui.horizontal(|ui| {
+                                    let mut done = task.done;
+                                    if ui.checkbox(&mut done, "").changed() {
+                                        to_toggle = Some(task.id.clone());
+                                    }
+                                    ui.label(RichText::new(&task.title).size(10.0).color(palette.text));
+                                    if ui.small_button("×").clicked() {
+                                        to_delete = Some(task.id.clone());
+                                    }
+                                });
+                            }
+                        }
+                        // Applica azioni.
+                        if let Some(id) = to_toggle {
+                            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                                t.done = !t.done;
+                                t.updated_at = crate::tasks::now_ts();
+                                let t = t.clone();
+                                let config = crate::api::ApiConfig::from_value(&self.root);
+                                if config.configured() {
+                                    let _ = crate::tasks::update_task(&config, &t);
+                                }
+                                crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                            }
+                        }
+                        if let Some(id) = to_delete {
+                            self.tasks.retain(|t| t.id != id);
+                            let config = crate::api::ApiConfig::from_value(&self.root);
+                            if config.configured() {
+                                let _ = crate::tasks::delete_task(&config, &id);
+                            }
+                            crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                        }
+                        if let Some(id) = to_pomodoro {
+                            self.pomodoro_task = Some(id);
+                            self.pomodoro_phase = PomodoroPhase::Work;
+                            self.pomodoro_running = true;
+                            self.pomodoro_deadline =
+                                Some(Instant::now() + Duration::from_secs(self.pomodoro_work_min as u64 * 60));
+                        }
+                        // Campo nuova task.
+                        ui.horizontal(|ui| {
+                            let field = ui.add_sized(
+                                [ui.available_width().min(160.0), 22.0],
+                                egui::TextEdit::singleline(&mut self.new_task_title)
+                                    .hint_text("+ Nuova task"),
+                            );
+                            let time_field = ui.add_sized(
+                                [60.0, 22.0],
+                                egui::TextEdit::singleline(&mut self.new_task_time)
+                                    .hint_text("ora"),
+                            );
+                            let enter = (field.lost_focus() || time_field.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if chip(ui, "Aggiungi", false, &palette) || enter {
+                                if !self.new_task_title.trim().is_empty() {
+                                    let due = if self.new_task_time.trim().is_empty() {
+                                        Some(selected.format("%Y-%m-%d").to_string())
+                                    } else {
+                                        Some(format!(
+                                            "{}T{}",
+                                            selected.format("%Y-%m-%d"),
+                                            self.new_task_time.trim()
+                                        ))
+                                    };
+                                    let task = crate::tasks::Task {
+                                        id: format!("local:{}", crate::tasks::now_ts()),
+                                        title: self.new_task_title.trim().to_owned(),
+                                        done: false,
+                                        due,
+                                        priority: 1,
+                                        updated_at: crate::tasks::now_ts(),
+                                        deleted: false,
+                                    };
+                                    let config = crate::api::ApiConfig::from_value(&self.root);
+                                    if config.configured() {
+                                        if let Ok(created) = crate::tasks::create_task(&config, &task) {
+                                            self.tasks.push(created);
+                                        } else {
+                                            self.tasks.push(task);
+                                        }
+                                    } else {
+                                        self.tasks.push(task);
+                                    }
+                                    crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                                    self.new_task_title.clear();
+                                    self.new_task_time.clear();
+                                }
+                            }
+                        });
                     });
             });
         });
@@ -4094,6 +4369,26 @@ impl Dock {
                     ui.label(RichText::new("Scarico il calendario ICS…").size(9.0).color(palette.muted));
                 }
 
+                ui.label(RichText::new("Pomodoro").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Lavoro (min)").size(9.5).color(palette.muted));
+                    let mut work = self.pomodoro_work_min as i32;
+                    if ui.add(egui::Slider::new(&mut work, 5..=60)).changed() {
+                        self.pomodoro_work_min = work as u32;
+                        section(&mut self.root, "pomodoro")["work_minutes"] =
+                            serde_json::json!(self.pomodoro_work_min);
+                        self.save();
+                    }
+                    ui.label(RichText::new("Pausa (min)").size(9.5).color(palette.muted));
+                    let mut brk = self.pomodoro_break_min as i32;
+                    if ui.add(egui::Slider::new(&mut brk, 1..=30)).changed() {
+                        self.pomodoro_break_min = brk as u32;
+                        section(&mut self.root, "pomodoro")["break_minutes"] =
+                            serde_json::json!(self.pomodoro_break_min);
+                        self.save();
+                    }
+                });
+
                 // NOKK di riserva: chiave OpenRouter, provider e modello.
                 ui.add_space(2.0);
                 ui.label(
@@ -4443,10 +4738,38 @@ impl eframe::App for Dock {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
+        // Pomodoro: avanza le fasi.
+        if self.pomodoro_running {
+            if let Some(deadline) = self.pomodoro_deadline {
+                if Instant::now() >= deadline {
+                    if self.pomodoro_phase == PomodoroPhase::Work {
+                        self.pomodoro_phase = PomodoroPhase::Break;
+                        self.pomodoro_deadline =
+                            Some(Instant::now() + Duration::from_secs(self.pomodoro_break_min as u64 * 60));
+                        self.event_toast = Some(ReceivedToast {
+                            message: "Pausa 5 minuti".to_owned(),
+                            until: Instant::now() + Duration::from_secs(10),
+                        });
+                    } else {
+                        self.pomodoro_running = false;
+                        self.pomodoro_deadline = None;
+                        self.event_toast = Some(ReceivedToast {
+                            message: "Pomodoro finito".to_owned(),
+                            until: Instant::now() + Duration::from_secs(10),
+                        });
+                    }
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        }
+
         // Calendario: aggiorna eventi (server + ICS) anche fuori dalla scheda,
         // così la pillola e le notifiche funzionano.
         self.refresh_calendar(&ctx, false);
         self.refresh_ics(&ctx, false);
+        self.refresh_tasks(&ctx, false);
 
         // Creazione evento richiesta dal launcher (file calendar.create).
         let create_path = self.config_path.with_file_name("calendar.create");

@@ -111,7 +111,22 @@ memoria e arriva a NOKK solo come testo.
 
 Il dock legge anche calendari pubblici ICS (HTTPS, Google/Apple) incollando il
 link in Impostazioni → Calendario ICS; gestisce ricorrenze giornaliere e
-settimanali (RRULE DAILY/WEEKLY con BYDAY, INTERVAL, COUNT, UNTIL) ed EXDATE. Nelle impostazioni, **Ascolto** spegne
+settimanali (RRULE DAILY/WEEKLY con BYDAY, INTERVAL, COUNT, UNTIL) ed EXDATE.
+
+## Task: rotte NOKK usate
+
+- `GET /api/v1/tasks` → `{ "tasks": [ { "id", "title", "done", "due"
+  (ISO, opzionale), "priority" (0/1/2), "updated_at" } ] }`
+- `POST /api/v1/tasks` con corpo `{ "title", "due", "priority" }` →
+  `{ "id", "updated_at" }`
+- `PATCH /api/v1/tasks/{id}` con corpo `{ "title", "done", "due",
+  "priority", "updated_at" }`
+- `DELETE /api/v1/tasks/{id}`
+
+Se il server non è configurato o non risponde, le task restano in locale
+(`tasks.json`) e si allineano quando il server torna raggiungibile (vince la
+modifica più recente per `updated_at`). Il timer Pomodoro (default 25/5 min,
+configurabili in Impostazioni) gira anche con la dock ridotta. Nelle impostazioni, **Ascolto** spegne
 e riaccende la wake word (spento, il microfono viene rilasciato): il segno del
 microfono nella barra e nell'intestazione del pannello indica che l'ascolto è
 attivo; a schermo intero resta solo un piccolo segno in alto a destra.
