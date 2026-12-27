@@ -290,7 +290,6 @@ mod sys {
     #[link(name = "gdi32")]
     unsafe extern "system" {
         pub fn GetObjectW(object: *mut c_void, size: i32, buffer: *mut c_void) -> i32;
-        pub fn DeleteObject(object: *mut c_void) -> i32;
     }
 }
 
@@ -1418,6 +1417,7 @@ pub fn quiet_frame(_frame: &mut eframe::Frame) {}
 
 /// Rende il processo per-monitor DPI aware, così su Windows 125/150% il testo
 /// e le icone restano netti invece di essere ingranditi dal sistema.
+#[cfg(not(windows))]
 pub fn enable_dpi_awareness() {}
 
 /// La finestra strumento esiste solo su Windows.
@@ -1488,5 +1488,118 @@ mod tests {
         assert!(hotkey_retry_due(Some(at), at));
         assert!(hotkey_retry_due(Some(at), at + HOTKEY_RETRY));
         assert_eq!(HOTKEY_RETRY, std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn no_duplicate_ffi_declarations_in_extern_blocks() {
+        // In cloud non compiliamo il codice Windows: questo test controlla
+        // che nessuna dichiarazione FFI (dentro i blocchi extern "system")
+        // sia ripetuta, come succede se si aggiunge due volte la stessa
+        // funzione (es. DeleteObject).
+        let source = include_str!("native.rs");
+        let mut in_extern = false;
+        let mut depth = 0i32;
+        let mut names: Vec<String> = Vec::new();
+        for line in source.lines() {
+            let t = line.trim();
+            if !in_extern && t.contains("extern \"system\"") {
+                in_extern = true;
+                depth = 0;
+                for ch in t.chars() {
+                    if ch == '{' { depth += 1; }
+                    if ch == '}' { depth -= 1; }
+                }
+                continue;
+            }
+            if in_extern {
+                if let Some(pos) = t.find("pub fn ") {
+                    let rest = &t[pos + 7..];
+                    let name: String = rest.chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        names.push(name);
+                    }
+                }
+                for ch in t.chars() {
+                    if ch == '{' { depth += 1; }
+                    if ch == '}' { depth -= 1; }
+                }
+                if depth <= 0 {
+                    in_extern = false;
+                }
+            }
+        }
+        // Cerca duplicati.
+        let mut duplicates: Vec<String> = Vec::new();
+        let mut sorted = names.clone();
+        sorted.sort();
+        for i in 1..sorted.len() {
+            if sorted[i] == sorted[i - 1] && !duplicates.contains(&sorted[i]) {
+                duplicates.push(sorted[i].clone());
+            }
+        }
+        assert!(
+            duplicates.is_empty(),
+            "Dichiarazioni FFI duplicate in native.rs: {:?}",
+            duplicates
+        );
+    }
+
+    #[test]
+    fn no_duplicate_top_level_functions_with_same_cfg() {
+        // Controlla che una funzione top-level non sia definita due volte con
+        // lo stesso cfg (es. due `enable_dpi_awareness` su Windows). coppie
+        // `#[cfg(windows)]` / `#[cfg(not(windows))]` sono legittime.
+        let source = include_str!("native.rs");
+        let lines: Vec<&str> = source.lines().collect();
+        #[derive(Clone)]
+        struct Def { name: String, windows: bool, not_windows: bool }
+        let mut defs: Vec<Def> = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("pub fn ") {
+                // estrai nome
+                let rest = &trimmed[7..];
+                let name: String = rest.chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    // guarda le righe precedenti non vuote per i cfg
+                    let mut windows = false;
+                    let mut not_windows = false;
+                    let mut j = i;
+                    while j > 0 {
+                        j -= 1;
+                        let prev = lines[j].trim();
+                        if prev.is_empty() { break; }
+                        if prev.contains("cfg(windows)") { windows = true; }
+                        if prev.contains("cfg(not(windows))") { not_windows = true; }
+                        if !prev.starts_with("#[") { break; }
+                    }
+                    defs.push(Def { name, windows, not_windows });
+                }
+            }
+            i += 1;
+        }
+        // raggruppa per nome
+        let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        let mut bad: Vec<String> = Vec::new();
+        for name in &names {
+            let group: Vec<&Def> = defs.iter().filter(|d| &d.name == name).collect();
+            if group.len() <= 1 { continue; }
+            // ammessa solo la coppia windows + not_windows
+            if group.len() == 2 {
+                let w = group.iter().filter(|d| d.windows && !d.not_windows).count();
+                let n = group.iter().filter(|d| d.not_windows && !d.windows).count();
+                if w == 1 && n == 1 { continue; }
+            }
+            bad.push(format!("{} ({} definizioni)", name, group.len()));
+        }
+        assert!(bad.is_empty(), "Definizioni top-level duplicate o ambigue: {:?}", bad);
     }
 }

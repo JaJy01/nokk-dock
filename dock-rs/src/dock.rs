@@ -606,6 +606,10 @@ pub struct Dock {
     /// Animazione (molla) dell'indicatore dell'assistente nel notch.
     assistant_pulse: f32,
     assistant_pulse_velocity: f32,
+    /// Rilevamento browser: stato stabile (con debounce) e candidato.
+    browser_mode: bool,
+    browser_candidate: bool,
+    browser_candidate_since: Instant,
     /// Prova dal vivo in corso o appena finita (wake word / livello).
     voice_test: Option<Arc<Mutex<VoiceTest>>>,
     /// In attesa dei tasti per la scorciatoia del launcher.
@@ -731,6 +735,9 @@ impl Dock {
             assistant_state: crate::assistant::AssistantState::Idle,
             assistant_pulse: 0.0,
             assistant_pulse_velocity: 0.0,
+            browser_mode: false,
+            browser_candidate: false,
+            browser_candidate_since: Instant::now(),
             hotkey_capture: false,
             extensions: Vec::new(),
             extensions_loaded: false,
@@ -3577,10 +3584,18 @@ impl eframe::App for Dock {
         }
 
         // Con un browser in primo piano la dock si fa piccola: le schede del
-        // browser restano libere. Si riapre portandoci il mouse sopra.
-        let browser = self.layout.browser_hide && crate::native::browser_active();
-        if browser && self.target_open {
-            self.set_target(false);
+        // browser restano libere. Si riapre portandoci il mouse sopra. Il
+        // rilevamento è debounced (150 ms) per evitare sfarfallii; se non si
+        // riesce a leggere la finestra in primo piano, la dock resta visibile.
+        let detected = self.layout.browser_hide && crate::native::browser_active();
+        if detected != self.browser_candidate {
+            self.browser_candidate = detected;
+            self.browser_candidate_since = Instant::now();
+        }
+        if self.browser_candidate != self.browser_mode
+            && self.browser_candidate_since.elapsed() >= Duration::from_millis(150)
+        {
+            self.browser_mode = self.browser_candidate;
             ctx.request_repaint();
         }
 
@@ -3615,6 +3630,12 @@ impl eframe::App for Dock {
                 compact,
             )
         };
+        // Con un browser in primo piano il pannello si chiude da solo, tranne
+        // quando il puntatore è sopra la dock (l'utente la sta usando).
+        let hovering = ui.rect_contains_pointer(panel);
+        if self.browser_mode && self.target_open && !hovering {
+            self.set_target(false);
+        }
         if ui.rect_contains_pointer(watch) {
             self.left_at = None;
             self.set_target(true);
