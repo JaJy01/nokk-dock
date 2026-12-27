@@ -3268,6 +3268,10 @@ impl LauncherApp {
         lock_path: PathBuf,
     ) -> Self {
         let palette = Palette::from_config(&root);
+        // Disegna alla risoluzione fisica del monitor, così il testo e le icone
+        // non vengono stirati dal sistema (niente sfocatura a 125/150%).
+        cc.egui_ctx
+            .set_pixels_per_point(crate::native::scale_factor());
         cc.egui_ctx.all_styles_mut(|style| {
             style.visuals.override_text_color = Some(palette.text);
             style.spacing.item_spacing = Vec2::new(6.0, 4.0);

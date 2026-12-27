@@ -264,6 +264,14 @@ mod sys {
             size: u32,
             flags: u32,
         ) -> usize;
+        pub fn SHDefExtractIconW(
+            psz_icon_file: *const u16,
+            i_index: i32,
+            u_flags: u32,
+            phicon_large: *mut *mut core::ffi::c_void,
+            phicon_small: *mut *mut core::ffi::c_void,
+            n_icon_size: u32,
+        ) -> i32;
     }
 
     #[link(name = "user32")]
@@ -671,6 +679,9 @@ pub fn extract_app_icon(path: &str, icons_dir: &std::path::Path) -> Option<Strin
         return Some(icon_path.to_string_lossy().to_string());
     }
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut png: Option<Vec<u8>> = None;
+
+    // 1) SHGetFileInfoW: funziona per la maggior parte dei .lnk.
     let mut info = sys::SHFILEINFOW {
         hIcon: std::ptr::null_mut(),
         iIcon: 0,
@@ -687,17 +698,55 @@ pub fn extract_app_icon(path: &str, icons_dir: &std::path::Path) -> Option<Strin
             sys::SHGFI_ICON | sys::SHGFI_LARGEICON,
         )
     };
-    if ret == 0 || info.hIcon.is_null() {
-        return None;
+    if ret != 0 && !info.hIcon.is_null() {
+        png = hicon_to_png(info.hIcon);
+        unsafe {
+            sys::DestroyIcon(info.hIcon);
+        }
     }
-    let png = hicon_to_png(info.hIcon);
-    unsafe {
-        sys::DestroyIcon(info.hIcon);
+
+    // 2) SHDefExtractIconW: secondo tentativo (risolve alcuni .lnk che il
+    //    metodo sopra non gestisce), a 48x48.
+    if png.is_none() {
+        let mut hicon: *mut core::ffi::c_void = std::ptr::null_mut();
+        let size = 48u32 | (16u32 << 16);
+        let hr = unsafe {
+            sys::SHDefExtractIconW(wide.as_ptr(), 0, 0, &mut hicon, std::ptr::null_mut(), size)
+        };
+        if hr == 0 && !hicon.is_null() {
+            png = hicon_to_png(hicon);
+            unsafe {
+                sys::DestroyIcon(hicon);
+            }
+        }
     }
-    let png = png?;
-    std::fs::write(&icon_path, png).ok()?;
-    Some(icon_path.to_string_lossy().to_string())
+
+    let result = if let Some(png) = png {
+        if std::fs::write(&icon_path, &png).is_ok() {
+            Some(icon_path.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Log per Franz: uno stato per ogni app.
+    let status = if result.is_some() { "OK" } else { "FAIL" };
+    let line = format!("{status}\t{path}\n");
+    let debug_path = icons_dir.join("debug.txt");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&debug_path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(line.as_bytes())
+        });
+
+    result
 }
+
 
 #[cfg(windows)]
 fn hicon_to_png(hicon: *mut core::ffi::c_void) -> Option<Vec<u8>> {
@@ -758,10 +807,8 @@ fn hicon_to_png(hicon: *mut core::ffi::c_void) -> Option<Vec<u8>> {
             bmiColors: [0],
         };
         let hdc = sys::GetDC(std::ptr::null_mut());
-        let mem_dc = sys::CreateCompatibleDC(hdc);
-        let old = sys::SelectObject(mem_dc, color);
         let lines = sys::GetDIBits(
-            mem_dc,
+            hdc,
             color,
             0,
             height as u32,
@@ -769,8 +816,6 @@ fn hicon_to_png(hicon: *mut core::ffi::c_void) -> Option<Vec<u8>> {
             &mut bmi,
             sys::DIB_RGB_COLORS,
         );
-        sys::SelectObject(mem_dc, old);
-        sys::DeleteDC(mem_dc);
         sys::ReleaseDC(std::ptr::null_mut(), hdc);
         sys::DeleteObject(color);
         sys::DeleteObject(icon_info.hbmMask);
@@ -1479,6 +1524,23 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 #[cfg(not(windows))]
 pub fn pick_file() -> Option<String> {
     None
+}
+
+/// Fattore di scala del sistema (96 dpi = 1.0). Usato per disegnare il
+/// launcher alla risoluzione fisica invece di lasciarlo stirare.
+#[cfg(windows)]
+pub fn scale_factor() -> f32 {
+    let dpi = unsafe { sys::GetDpiForSystem() };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn scale_factor() -> f32 {
+    1.0
 }
 
 #[cfg(test)]

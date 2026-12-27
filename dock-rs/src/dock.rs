@@ -3432,7 +3432,9 @@ impl eframe::App for Dock {
                     ctx.request_repaint();
                 }
                 crate::native::TrayAction::Quit => {
+                    crate::native::stop_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    std::process::exit(0);
                 }
             }
         }
