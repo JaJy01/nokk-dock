@@ -202,6 +202,7 @@ pub enum Tab {
     Clock,
     Clipboard,
     Nokk,
+    Calendar,
     News,
     Received,
     /// Non sta nell'elenco `widgets`: si apre dall'ingranaggio in fondo al rail.
@@ -211,13 +212,14 @@ pub enum Tab {
 impl Tab {
     /// Le schede che si possono accendere e spegnere dalle impostazioni.
     /// Novità e Ricevuti restano raggiungibili dal launcher, non come schede.
-    const WIDGETS: [Tab; 6] = [
+    const WIDGETS: [Tab; 7] = [
         Tab::Music,
         Tab::Weather,
         Tab::System,
         Tab::Clock,
         Tab::Clipboard,
         Tab::Nokk,
+        Tab::Calendar,
     ];
 
     fn key(self) -> &'static str {
@@ -228,6 +230,7 @@ impl Tab {
             Tab::Clock => "clock",
             Tab::Clipboard => "clipboard",
             Tab::Nokk => "nokk",
+            Tab::Calendar => "calendar",
             Tab::News => "news",
             Tab::Received => "received",
             Tab::Settings => "settings",
@@ -242,6 +245,7 @@ impl Tab {
             Tab::Clock => "Ora",
             Tab::Clipboard => "Appunti",
             Tab::Nokk => "NOKK",
+            Tab::Calendar => "Calendario",
             Tab::News => "Novità",
             Tab::Received => "Ricevuti",
             Tab::Settings => "Impostazioni",
@@ -256,6 +260,7 @@ impl Tab {
             Tab::Clock => "clock",
             Tab::Clipboard => "clipboard",
             Tab::Nokk => "spark",
+            Tab::Calendar => "calendar",
             Tab::News => "news",
             Tab::Received => "inbox",
             Tab::Settings => "gear",
@@ -270,6 +275,7 @@ impl Tab {
             "clock" => Some(Tab::Clock),
             "clipboard" => Some(Tab::Clipboard),
             "nokk" => Some(Tab::Nokk),
+            "calendar" => Some(Tab::Calendar),
             _ => None,
         }
     }
@@ -564,6 +570,19 @@ pub struct Dock {
     news_cache: PathBuf,
     news_rx: Option<std::sync::mpsc::Receiver<Result<crate::news::News, String>>>,
     news_notice: Option<String>,
+    /// Eventi del calendario dal server NOKK (vuoto se offline).
+    calendar_events: Vec<crate::calendar::CalendarEvent>,
+    /// Mese mostrato: (anno, mese 1..12).
+    calendar_month: (i32, u32),
+    /// Giorno scelto nella griglia.
+    calendar_selected: chrono::NaiveDate,
+    calendar_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::calendar::CalendarEvent>, String>>>,
+    /// Intervallo (primo, ultimo giorno) già chiesto al server.
+    calendar_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+    /// Ultima volta che si è chiesto qualcosa al server.
+    calendar_checked_at: Option<Instant>,
+    /// Avviso mostrato al posto degli eventi (server assente o errore).
+    calendar_notice: Option<String>,
     /// Note, link e file mandati da altri utenti NOKK (`ricevuti.json`).
     received: Vec<crate::received::ReceivedItem>,
     received_path: PathBuf,
@@ -716,6 +735,17 @@ impl Dock {
             news_cache,
             news_rx: None,
             news_notice: None,
+            calendar_events: Vec::new(),
+            calendar_month: {
+                let today = chrono::Local::now().date_naive();
+                use chrono::Datelike;
+                (today.year(), today.month())
+            },
+            calendar_selected: chrono::Local::now().date_naive(),
+            calendar_rx: None,
+            calendar_range: None,
+            calendar_checked_at: None,
+            calendar_notice: None,
             received,
             received_path,
             received_seen_path,
@@ -1050,6 +1080,7 @@ impl Dock {
                 .cloned()
                 .unwrap_or_else(|| "Appunti vuoti".to_owned()),
             Tab::Nokk => "Chiedi a NOKK".to_owned(),
+            Tab::Calendar => "Calendario".to_owned(),
             Tab::News => {
                 if self.news.is_empty() {
                     "Novità da GitHub".to_owned()
@@ -1377,6 +1408,7 @@ impl Dock {
             Tab::Clipboard => self.page_clipboard(&mut area),
             Tab::Nokk => self.page_nokk(&mut area, ctx),
             Tab::News => self.page_news(&mut area, ctx),
+            Tab::Calendar => self.page_calendar(&mut area, ctx),
             Tab::Received => self.page_received(&mut area),
             Tab::Settings => self.page_settings(&mut area, ctx),
         }
@@ -1927,6 +1959,9 @@ impl Dock {
         self.layout = Layout::from_config(&self.root);
         self.tabs = tabs_from(&self.root);
         self.tab = self.tabs[0];
+        self.calendar_range = None;
+        self.calendar_checked_at = None;
+        self.calendar_notice = None;
         self.city = WeatherSettings::from_value(&self.root).city.clone();
         self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
         let fallback = crate::fallback::FallbackConfig::from_value(&self.root);
@@ -2476,6 +2511,366 @@ impl Dock {
             repaint.request_repaint();
         });
         ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// Mese precedente nella griglia.
+    fn calendar_prev_month(&mut self) {
+        let (y, m) = self.calendar_month;
+        if m == 1 {
+            self.calendar_month = (y - 1, 12);
+        } else {
+            self.calendar_month = (y, m - 1);
+        }
+        self.calendar_range = None;
+        self.calendar_checked_at = None;
+    }
+
+    /// Mese successivo nella griglia.
+    fn calendar_next_month(&mut self) {
+        let (y, m) = self.calendar_month;
+        if m == 12 {
+            self.calendar_month = (y + 1, 1);
+        } else {
+            self.calendar_month = (y, m + 1);
+        }
+        self.calendar_range = None;
+        self.calendar_checked_at = None;
+    }
+
+    /// Primo e ultimo giorno della griglia a sei righe per il mese mostrato.
+    fn calendar_grid_bounds(&self) -> (chrono::NaiveDate, chrono::NaiveDate) {
+        use chrono::Datelike;
+        let (year, month) = self.calendar_month;
+        let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+        let leading = first.weekday().num_days_from_monday() as i64;
+        let start = first - chrono::Duration::days(leading);
+        let end = start + chrono::Duration::days(41);
+        (start, end)
+    }
+
+    /// Chiede al server gli eventi del mese mostrato (se configurato).
+    fn refresh_calendar(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        // Raccoglie la risposta del thread, se è arrivata.
+        let mut got: Option<Result<Vec<crate::calendar::CalendarEvent>, String>> = None;
+        let mut drop = false;
+        if let Some(rx) = &self.calendar_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.calendar_rx = None;
+        }
+        if let Some(result) = got {
+            self.calendar_rx = None;
+            match result {
+                Ok(events) => {
+                    self.calendar_events = events;
+                    self.calendar_notice = None;
+                }
+                Err(error) => {
+                    self.calendar_events = Vec::new();
+                    self.calendar_notice = Some(format!(
+                        "{error} Calendario in locale."
+                    ));
+                }
+            }
+            self.calendar_checked_at = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        if self.calendar_rx.is_some() {
+            return;
+        }
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        if !config.configured() {
+            if self.calendar_notice.is_none() {
+                self.calendar_notice = Some(
+                    "Calendario in locale: configura il server NOKK in dock.json.".to_owned(),
+                );
+            }
+            return;
+        }
+        let (from, to) = self.calendar_grid_bounds();
+        // Non ripetere la stessa richiesta troppo spesso.
+        if !force
+            && self.calendar_range == Some((from, to))
+            && self
+                .calendar_checked_at
+                .map(|at| at.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        // In caso di errore recente, attendi prima di riprovare.
+        if self.calendar_notice.is_some()
+            && self
+                .calendar_checked_at
+                .map(|at| at.elapsed() < Duration::from_secs(30))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        self.calendar_range = Some((from, to));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.calendar_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::calendar::fetch_events(&config, from, to);
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
+    fn page_calendar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.refresh_calendar(ctx, false);
+        let palette = self.palette.clone();
+        let today = chrono::Local::now().date_naive();
+        use chrono::Datelike;
+
+        // Intestazione: mese/anno e frecce.
+        ui.horizontal(|ui| {
+            if chip(ui, "‹", false, &palette) {
+                self.calendar_prev_month();
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} {}",
+                    month_name(self.calendar_month.1),
+                    self.calendar_month.0
+                ))
+                .size(14.0)
+                .color(palette.text)
+                .strong(),
+            );
+            if chip(ui, "›", false, &palette) {
+                self.calendar_next_month();
+            }
+            if chip(ui, "Oggi", false, &palette) {
+                self.calendar_month = (today.year(), today.month());
+                self.calendar_selected = today;
+                self.calendar_range = None;
+                self.calendar_checked_at = None;
+            }
+            if self.calendar_rx.is_some() {
+                ui.label(RichText::new("Carico…").size(9.5).color(palette.muted));
+            }
+        });
+        if let Some(notice) = &self.calendar_notice {
+            ui.label(RichText::new(notice).size(9.0).color(palette.muted));
+        }
+        ui.add_space(4.0);
+
+        let total_width = ui.available_width();
+        let grid_width = (total_width * 0.56).max(180.0);
+        let events_width = (total_width - grid_width - 8.0).max(120.0);
+        let body_height = ui.available_height().max(120.0);
+
+        ui.horizontal(|ui| {
+            // --- Griglia del mese ---
+            ui.vertical(|ui| {
+                ui.set_width(grid_width);
+                // Intestazione giorni della settimana.
+                let cell = (grid_width / 7.0).floor().max(20.0);
+                ui.horizontal(|ui| {
+                    for name in ["lun", "mar", "mer", "gio", "ven", "sab", "dom"] {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(cell, 14.0), egui::Sense::hover());
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            name,
+                            FontId::proportional(9.0),
+                            palette.muted,
+                        );
+                    }
+                });
+                // Eventi raggruppati per giorno.
+                use std::collections::HashMap;
+                let mut by_day: HashMap<chrono::NaiveDate, usize> = HashMap::new();
+                for event in &self.calendar_events {
+                    if let Some(date) = event.date() {
+                        *by_day.entry(date).or_insert(0) += 1;
+                    }
+                }
+                let (year, month) = self.calendar_month;
+                let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+                let leading = first.weekday().num_days_from_monday() as usize;
+                let mut days_in_month = 28u32;
+                while chrono::NaiveDate::from_ymd_opt(year, month, days_in_month + 1).is_some() {
+                    days_in_month += 1;
+                }
+                let total_cells = ((leading + days_in_month as usize + 6) / 7) * 7;
+                let rows = total_cells / 7;
+                let available_for_grid = (body_height - 16.0).max(60.0);
+                let row_height = (available_for_grid / rows as f32).max(22.0);
+                for row in 0..rows {
+                    ui.horizontal(|ui| {
+                        for col in 0..7 {
+                            let idx = row * 7 + col;
+                            let offset = idx as i64 - leading as i64;
+                            let date = first + chrono::Duration::days(offset);
+                            let in_month =
+                                date.month() == month && date.year() == year;
+                            let is_today = date == today;
+                            let is_selected = date == self.calendar_selected;
+                            let is_weekend = col >= 5;
+                            let has_event = by_day.contains_key(&date);
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(cell, row_height),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter();
+                            let center = egui::pos2(rect.center().x, rect.center().y - 2.0);
+                            if is_today {
+                                painter.circle_filled(
+                                    center,
+                                    cell.min(row_height) * 0.34,
+                                    palette.accent,
+                                );
+                            } else if is_selected {
+                                painter.circle_stroke(
+                                    center,
+                                    cell.min(row_height) * 0.34,
+                                    Stroke::new(1.2, palette.accent),
+                                );
+                            }
+                            let text_color = if is_today {
+                                palette.on_accent
+                            } else if !in_month {
+                                prune(palette.muted, palette.panel, 0.55)
+                            } else if is_weekend {
+                                palette.muted
+                            } else {
+                                palette.text
+                            };
+                            painter.text(
+                                center,
+                                Align2::CENTER_CENTER,
+                                date.day().to_string(),
+                                FontId::proportional(11.0),
+                                text_color,
+                            );
+                            if has_event {
+                                let dot_color = if is_today {
+                                    palette.on_accent
+                                } else {
+                                    palette.accent
+                                };
+                                painter.circle_filled(
+                                    egui::pos2(rect.center().x, rect.bottom() - 4.0),
+                                    2.0,
+                                    dot_color,
+                                );
+                            }
+                            if response.clicked() {
+                                self.calendar_selected = date;
+                            }
+                            let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                    });
+                }
+            });
+            ui.add_space(8.0);
+            // --- Eventi del giorno ---
+            ui.vertical(|ui| {
+                ui.set_width(events_width);
+                let selected = self.calendar_selected;
+                ui.label(
+                    RichText::new(format_date_long(selected))
+                        .size(12.0)
+                        .color(palette.text)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                let day_events: Vec<&crate::calendar::CalendarEvent> = self
+                    .calendar_events
+                    .iter()
+                    .filter(|event| event.date() == Some(selected))
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("dock-calendar-events")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if day_events.is_empty() {
+                            ui.label(
+                                RichText::new("Nessun evento").size(10.5).color(palette.muted),
+                            );
+                        } else {
+                            for event in &day_events {
+                                let frame = egui::Frame::NONE
+                                    .fill(palette.soft)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(&event.title)
+                                                .size(11.5)
+                                                .color(palette.text)
+                                                .strong(),
+                                        );
+                                        let time = time_part(&event.start);
+                                        if !time.is_empty() {
+                                            ui.label(
+                                                RichText::new(time)
+                                                    .size(9.5)
+                                                    .color(palette.muted),
+                                            );
+                                        }
+                                        if let Some(location) = &event.location {
+                                            ui.label(
+                                                RichText::new(location)
+                                                    .size(9.5)
+                                                    .color(palette.muted),
+                                            );
+                                        }
+                                    });
+                                let _ = frame;
+                                ui.add_space(4.0);
+                            }
+                        }
+                        // Prossimi eventi (7 giorni dopo il giorno scelto).
+                        let upcoming: Vec<&crate::calendar::CalendarEvent> = self
+                            .calendar_events
+                            .iter()
+                            .filter(|event| {
+                                event.date().map(|date| {
+                                    date > selected && date <= selected + chrono::Duration::days(7)
+                                }) == Some(true)
+                            })
+                            .collect();
+                        if !upcoming.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Prossimi")
+                                    .size(10.0)
+                                    .color(palette.muted),
+                            );
+                            for event in &upcoming {
+                                if let Some(date) = event.date() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            format_date_short(date),
+                                            event.title
+                                        ))
+                                        .size(9.5)
+                                        .color(palette.text),
+                                    );
+                                }
+                            }
+                        }
+                        // Predisposizione per le task (arriveranno dopo).
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Task: prossimamente")
+                                .size(9.0)
+                                .color(palette.muted),
+                        );
+                    });
+            });
+        });
     }
 
     fn page_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -4172,9 +4567,92 @@ fn draw_icon(
                 color,
             );
         }
+        "calendar" => {
+            let body = Rect::from_center_size(center, Vec2::new(r * 1.45, r * 1.45));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+            let top = body.top() + r * 0.4;
+            painter.line_segment(
+                [egui::pos2(body.left(), top), egui::pos2(body.right(), top)],
+                stroke,
+            );
+            for offset in [-r * 0.35, r * 0.35] {
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x + offset, body.top() - r * 0.15),
+                        egui::pos2(center.x + offset, body.top() + r * 0.15),
+                    ],
+                    stroke,
+                );
+            }
+            for (dx, dy) in [(-0.35_f32, 0.05_f32), (0.0, 0.05), (0.35, 0.05)] {
+                painter.circle_filled(
+                    egui::pos2(center.x + r * dx, center.y + r * dy),
+                    r * 0.12,
+                    color,
+                );
+            }
+        }
         _ => {
             painter.circle_filled(center, r * 0.5, color);
         }
+    }
+}
+
+/// Nome del mese in italiano.
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "gennaio",
+        2 => "febbraio",
+        3 => "marzo",
+        4 => "aprile",
+        5 => "maggio",
+        6 => "giugno",
+        7 => "luglio",
+        8 => "agosto",
+        9 => "settembre",
+        10 => "ottobre",
+        11 => "novembre",
+        12 => "dicembre",
+        _ => "",
+    }
+}
+
+/// Nome del giorno della settimana in italiano.
+fn weekday_name(weekday: chrono::Weekday) -> &'static str {
+    match weekday {
+        chrono::Weekday::Mon => "lunedì",
+        chrono::Weekday::Tue => "martedì",
+        chrono::Weekday::Wed => "mercoledì",
+        chrono::Weekday::Thu => "giovedì",
+        chrono::Weekday::Fri => "venerdì",
+        chrono::Weekday::Sat => "sabato",
+        chrono::Weekday::Sun => "domenica",
+    }
+}
+
+fn format_date_long(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    format!(
+        "{} {} {}",
+        weekday_name(date.weekday()),
+        date.day(),
+        month_name(date.month())
+    )
+}
+
+fn format_date_short(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    format!("{} {}", date.day(), month_name(date.month()))
+}
+
+fn time_part(start: &str) -> String {
+    let trimmed = start.trim();
+    if let Some(index) = trimmed.find('T') {
+        trimmed[index + 1..].trim().to_owned()
+    } else if trimmed.len() > 10 {
+        trimmed[10..].trim().to_owned()
+    } else {
+        String::new()
     }
 }
 

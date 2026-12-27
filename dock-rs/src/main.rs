@@ -15,6 +15,7 @@
 mod api;
 mod assistant;
 mod ask;
+mod calendar;
 mod capture;
 mod data;
 mod desktop;
