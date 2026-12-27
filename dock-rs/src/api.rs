@@ -404,7 +404,7 @@ pub(crate) fn ask_ex_with_first_wait(
     }
     if config.api_key.trim().is_empty() {
         return Err(AskError::Other(
-            "Chiave API mancante: creala in NOKK → Impostazioni → API.".to_owned(),
+            "Chiave API mancante: creala in NOKK -> Impostazioni -> API.".to_owned(),
         ));
     }
     let timeout = config.timeout;

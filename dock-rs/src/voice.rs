@@ -669,7 +669,7 @@ pub fn transcribe(api: &ApiConfig, wav: &[u8]) -> Result<String, String> {
     }
     if api.api_key.trim().is_empty() {
         return Err(
-            "Chiave API mancante: creala in NOKK → Impostazioni → API e aggiungila a dock.json."
+            "Chiave API mancante: creala in NOKK -> Impostazioni -> API e aggiungila a dock.json."
                 .to_owned(),
         );
     }

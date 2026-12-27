@@ -80,6 +80,18 @@ impl FallbackConfig {
                 }
             }
         }
+        // Ripiego: se la chiave OpenRouter è stata messa per errore in
+        // nokk.api_key (e sembra una chiave OpenRouter), la si usa lo stesso.
+        if config.api_key.is_empty() {
+            if let Some(nokk) = root.get("nokk").and_then(Value::as_object) {
+                if let Some(value) = nokk.get("api_key").and_then(Value::as_str) {
+                    let trimmed = value.trim();
+                    if trimmed.starts_with("sk-or") {
+                        config.api_key = trimmed.to_owned();
+                    }
+                }
+            }
+        }
         if let Some(value) = section.get("provider_url").and_then(Value::as_str) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {

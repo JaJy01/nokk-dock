@@ -669,9 +669,12 @@ impl AskApp {
             self.start_extension_job(ctx, text, request);
             return;
         }
-        if !self.api.configured() {
-            self.status = if self.api.api_key.is_empty() {
-                "Chiave API mancante: creala in NOKK → Impostazioni → API.".to_owned()
+        let fallback = fallback_config(&self.config_path);
+        if !self.api.configured() && !fallback.configured() {
+            self.status = if self.api.api_key.is_empty() && fallback.api_key.is_empty() {
+                "Chiave OpenRouter mancante: inseriscila in Impostazioni -> NOKK di riserva -> Chiave OpenRouter (non in API di NOKK).".to_owned()
+            } else if self.api.api_key.is_empty() {
+                "Chiave API NOKK mancante: creala in Impostazioni -> API (oppure usa solo NOKK di riserva).".to_owned()
             } else {
                 "Indica l'indirizzo di NOKK in dock.json.".to_owned()
             };
@@ -685,7 +688,6 @@ impl AskApp {
         self.idle_deadline = None;
         self.typing_paused = false;
         let api = self.api.clone();
-        let fallback = fallback_config(&self.config_path);
         let limiter = self.fallback_limiter.clone();
         let image = self.image.take();
         let history = self.history.clone();
@@ -709,17 +711,23 @@ impl AskApp {
                 let _ = events.send(event);
                 painter.request_repaint();
             };
-            let outcome = match crate::api::ask_ex(&api, &text, image.as_ref(), &history, &emit)
-            {
-                Ok(reply) => Ok((reply, false)),
-                Err(error) if should_fallback(error.is_unreachable(), &fallback) => {
-                    emit(AskEvent::Status(
-                        "NOKK non risponde: uso NOKK di riserva…".to_owned(),
-                    ));
-                    crate::fallback::ask(&fallback, &text, &history, &limiter)
-                        .map(|reply| (reply, true))
+            let outcome = if !api.configured() {
+                // Solo NOKK di riserva: non c'è server NOKK configurato.
+                emit(AskEvent::Status("Uso NOKK di riserva…".to_owned()));
+                crate::fallback::ask(&fallback, &text, &history, &limiter)
+                    .map(|reply| (reply, true))
+            } else {
+                match crate::api::ask_ex(&api, &text, image.as_ref(), &history, &emit) {
+                    Ok(reply) => Ok((reply, false)),
+                    Err(error) if should_fallback(error.is_unreachable(), &fallback) => {
+                        emit(AskEvent::Status(
+                            "NOKK non risponde: uso NOKK di riserva…".to_owned(),
+                        ));
+                        crate::fallback::ask(&fallback, &text, &history, &limiter)
+                            .map(|reply| (reply, true))
+                    }
+                    Err(error) => Err(error.message()),
                 }
-                Err(error) => Err(error.message()),
             };
             match outcome {
                 Ok((reply, from_fallback)) => {
