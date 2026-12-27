@@ -96,7 +96,22 @@ tutto, serve internet solo quella volta).
 L'audio resta sul PC. Nessun audio viene salvato. Prima di «hey nokk» non
 viene registrato nulla: il microfono ascolta solo in memoria per riconoscere
 la frase di attivazione. Anche la domanda successiva viene trascritta in
-memoria e arriva a NOKK solo come testo. Nelle impostazioni, **Ascolto** spegne
+memoria e arriva a NOKK solo come testo.
+
+## Calendario: rotte NOKK usate
+
+- `GET /api/v1/calendar/events?from=YYYY-MM-DD&to=YYYY-MM-DD` con header
+  `X-API-Key`: restituisce `{ "events": [ { "id", "title", "start"
+  (ISO, con o senza ora), "end", "location", "all_day" } ] }`. Il dock accetta
+  anche le chiavi `items` o `data`, e `summary`/`name` al posto di `title`.
+- `POST /api/v1/calendar/events` con header `X-API-Key` e corpo JSON
+  `{ "title", "start", "end", "location", "all_day" }`: crea un evento. Se la
+  rotta non esiste (404/405), il dock salva l'evento in locale
+  (`calendar-local.json`) e lo dice chiaramente.
+
+Il dock legge anche calendari pubblici ICS (HTTPS, Google/Apple) incollando il
+link in Impostazioni → Calendario ICS; gestisce ricorrenze giornaliere e
+settimanali (RRULE DAILY/WEEKLY con BYDAY, INTERVAL, COUNT, UNTIL) ed EXDATE. Nelle impostazioni, **Ascolto** spegne
 e riaccende la wake word (spento, il microfono viene rilasciato): il segno del
 microfono nella barra e nell'intestazione del pannello indica che l'ascolto è
 attivo; a schermo intero resta solo un piccolo segno in alto a destra.

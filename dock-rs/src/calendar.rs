@@ -29,7 +29,7 @@ use chrono::NaiveDate;
 use serde_json::Value;
 
 /// Un evento del calendario, così come arriva dal server NOKK.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CalendarEvent {
     pub id: String,
     pub title: String,
@@ -37,6 +37,8 @@ pub struct CalendarEvent {
     pub start: String,
     pub end: Option<String>,
     pub location: Option<String>,
+    #[serde(default)]
+    pub all_day: bool,
 }
 
 impl CalendarEvent {
@@ -149,15 +151,86 @@ pub fn parse_events(value: &Value) -> Vec<CalendarEvent> {
             .or_else(|| item.get("place"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let all_day = item
+            .get("all_day")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         events.push(CalendarEvent {
             id,
             title,
             start,
             end,
             location,
+            all_day,
         });
     }
     events
+}
+
+/// Tenta di creare un evento sul server NOKK.
+/// Restituisce il messaggio di esito, oppure un errore (il chiamante salva
+/// in locale se il server non supporta la rotta).
+pub fn create_event(config: &crate::api::ApiConfig, event: &CalendarEvent) -> Result<String, String> {
+    if !config.configured() {
+        return Err("Server NOKK non configurato.".to_owned());
+    }
+    let payload = serde_json::json!({
+        "title": event.title,
+        "start": event.start,
+        "end": event.end,
+        "location": event.location,
+        "all_day": event.all_day,
+    });
+    let url = format!("{}/api/v1/calendar/events", config.base_url);
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(config.timeout))
+        .build()
+        .new_agent();
+    let mut request = agent.post(&url);
+    if !config.api_key.is_empty() {
+        request = request.header("X-API-Key", &config.api_key);
+    }
+    let mut response = request
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("User-Agent", "nokk-dock-rs/0.1")
+        .send(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned()))
+        .map_err(|error| connection_message(&error))?;
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    if status >= 400 {
+        return Err(if status == 404 || status == 405 {
+            "NOKK non supporta ancora la creazione eventi.".to_owned()
+        } else {
+            format!("NOKK ha risposto {status}.")
+        });
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    Ok(value
+        .get("message")
+        .or_else(|| value.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Evento creato.")
+        .to_owned())
+}
+
+/// Carica gli eventi salvati in locale.
+pub fn load_local_events(path: &std::path::Path) -> Vec<CalendarEvent> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Salva gli eventi locali su disco.
+pub fn save_local_events(path: &std::path::Path, events: &[CalendarEvent]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(events) {
+        let _ = std::fs::write(path, text);
+    }
 }
 
 fn connection_message(error: &ureq::Error) -> String {

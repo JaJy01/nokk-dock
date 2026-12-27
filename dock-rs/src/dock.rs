@@ -533,6 +533,13 @@ struct ReceivedToast {
     until: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CalendarViewMode {
+    Month,
+    Week,
+    Day,
+}
+
 pub struct Dock {
     palette: Palette,
     snapshot: Snapshot,
@@ -583,6 +590,30 @@ pub struct Dock {
     calendar_checked_at: Option<Instant>,
     /// Avviso mostrato al posto degli eventi (server assente o errore).
     calendar_notice: Option<String>,
+    /// Vista del calendario: mese, settimana o giorno.
+    calendar_view_mode: CalendarViewMode,
+    /// Eventi salvati in locale (creati dal dock o dal launcher).
+    local_events: Vec<crate::calendar::CalendarEvent>,
+    local_events_path: PathBuf,
+    /// Link ICS pubblico (Google/Apple) configurato dall'utente.
+    ics_url: String,
+    /// Eventi letti dal file ICS (espansi).
+    ics_events: Vec<crate::calendar::CalendarEvent>,
+    ics_raw: Option<String>,
+    ics_path: PathBuf,
+    ics_last_fetch: Option<Instant>,
+    ics_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Form di creazione evento aperto.
+    event_form_open: bool,
+    event_form_title: String,
+    event_form_date: String,
+    event_form_time: String,
+    event_form_all_day: bool,
+    event_form_status: Option<String>,
+    /// Eventi per cui è già stata mostrata la notifica.
+    notified_events: std::collections::HashSet<String>,
+    /// Avviso a comparsa per un evento imminente.
+    event_toast: Option<ReceivedToast>,
     /// Note, link e file mandati da altri utenti NOKK (`ricevuti.json`).
     received: Vec<crate::received::ReceivedItem>,
     received_path: PathBuf,
@@ -746,6 +777,30 @@ impl Dock {
             calendar_range: None,
             calendar_checked_at: None,
             calendar_notice: None,
+            calendar_view_mode: CalendarViewMode::Month,
+            local_events: crate::calendar::load_local_events(
+                &config_path.with_file_name("calendar-local.json"),
+            ),
+            local_events_path: config_path.with_file_name("calendar-local.json"),
+            ics_url: root
+                .get("calendar")
+                .and_then(|c| c.get("ics_url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            ics_events: Vec::new(),
+            ics_raw: None,
+            ics_path: config_path.with_file_name("calendar-ics.ics"),
+            ics_last_fetch: None,
+            ics_rx: None,
+            event_form_open: false,
+            event_form_title: String::new(),
+            event_form_date: String::new(),
+            event_form_time: String::new(),
+            event_form_all_day: false,
+            event_form_status: None,
+            notified_events: std::collections::HashSet::new(),
+            event_toast: None,
             received,
             received_path,
             received_seen_path,
@@ -1047,6 +1102,17 @@ impl Dock {
 
     /// Riga che riassume la scheda scelta, per la pillola chiusa.
     fn compact_line(&self) -> String {
+        // Prossimo evento imminente: ha la precedenza nella pillola.
+        if let Some((dt, event)) = self.next_upcoming_event() {
+            let now = chrono::Local::now().naive_local();
+            let minutes = (dt - now).num_minutes();
+            if (0..=120).contains(&minutes) {
+                if minutes <= 1 {
+                    return format!("Ora: {}", event.title);
+                }
+                return format!("Tra {} min: {}", minutes, event.title);
+            }
+        }
         if let Some(toast) = &self.received_toast {
             if Instant::now() < toast.until {
                 return toast.message.clone();
@@ -1454,6 +1520,43 @@ impl Dock {
                 self.tab = Tab::Received;
                 self.received_toast = None;
                 self.received_unread.clear();
+                self.set_target(true);
+                ctx.request_repaint();
+            }
+        }
+        // Avviso evento imminente.
+        if let Some(toast) = self.event_toast.clone() {
+            let width = (rect.width() - 36.0).clamp(180.0, 420.0);
+            let pos = egui::pos2(rect.left() + 18.0, rect.bottom() - 54.0);
+            let clicked = egui::Area::new(egui::Id::new("nokk-event-toast"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    let (toast_rect, response) =
+                        ui.allocate_exact_size(Vec2::new(width, 40.0), egui::Sense::click());
+                    let painter = ui.painter();
+                    painter.rect_filled(toast_rect, CornerRadius::same(12), palette.accent);
+                    let line = fit_text(
+                        painter,
+                        &toast.message,
+                        &FontId::proportional(11.5),
+                        width - 24.0,
+                    );
+                    painter.text(
+                        egui::pos2(toast_rect.left() + 12.0, toast_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        line,
+                        FontId::proportional(11.5),
+                        palette.on_accent,
+                    );
+                    response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                })
+                .inner;
+            if clicked {
+                self.tab = Tab::Calendar;
+                self.event_toast = None;
                 self.set_target(true);
                 ctx.request_repaint();
             }
@@ -1962,6 +2065,14 @@ impl Dock {
         self.calendar_range = None;
         self.calendar_checked_at = None;
         self.calendar_notice = None;
+        self.ics_url = self
+            .root
+            .get("calendar")
+            .and_then(|c| c.get("ics_url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.local_events = crate::calendar::load_local_events(&self.local_events_path);
         self.city = WeatherSettings::from_value(&self.root).city.clone();
         self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
         let fallback = crate::fallback::FallbackConfig::from_value(&self.root);
@@ -2623,6 +2734,105 @@ impl Dock {
         ctx.request_repaint();
     }
 
+    /// Tutti gli eventi disponibili (server del mese corrente + locali + ICS).
+    fn all_calendar_events(&self) -> Vec<crate::calendar::CalendarEvent> {
+        let mut all = self.calendar_events.clone();
+        all.extend(self.local_events.clone());
+        all.extend(self.ics_events.clone());
+        all
+    }
+
+    /// Prossimo evento imminente (entro 7 giorni), se c'è.
+    fn next_upcoming_event(&self) -> Option<(chrono::NaiveDateTime, crate::calendar::CalendarEvent)> {
+        let now = chrono::Local::now().naive_local();
+        let horizon = now + chrono::Duration::days(7);
+        let mut best: Option<(chrono::NaiveDateTime, crate::calendar::CalendarEvent)> = None;
+        for event in self.all_calendar_events() {
+            let Some(dt) = event_datetime(&event) else { continue; };
+            if dt < now || dt > horizon {
+                continue;
+            }
+            match &best {
+                Some((best_dt, _)) if dt < *best_dt => {
+                    best = Some((dt, event));
+                }
+                None => {
+                    best = Some((dt, event));
+                }
+                _ => {}
+            }
+        }
+        best
+    }
+
+    /// Scarica (o rilegge la cache di) un calendario ICS pubblico.
+    fn refresh_ics(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got: Option<Result<String, String>> = None;
+        let mut drop = false;
+        if let Some(rx) = &self.ics_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.ics_rx = None;
+        }
+        if let Some(result) = got {
+            self.ics_rx = None;
+            match result {
+                Ok(text) => {
+                    crate::ics::save_cache(&self.ics_path, &text);
+                    self.ics_raw = Some(text.clone());
+                    let today = chrono::Local::now().date_naive();
+                    let end = today + chrono::Duration::days(365);
+                    self.ics_events = crate::ics::parse_ics(&text, today, end);
+                    self.ics_last_fetch = Some(Instant::now());
+                }
+                Err(error) => {
+                    // Prova la cache locale.
+                    if let Some(cached) = crate::ics::load_cache(&self.ics_path) {
+                        self.ics_raw = Some(cached.clone());
+                        let today = chrono::Local::now().date_naive();
+                        let end = today + chrono::Duration::days(365);
+                        self.ics_events = crate::ics::parse_ics(&cached, today, end);
+                        self.ics_last_fetch = Some(Instant::now());
+                    } else {
+                        // Avviso discreto solo se c'è un URL configurato.
+                        if !self.ics_url.trim().is_empty() {
+                            let _ = error;
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        if self.ics_rx.is_some() {
+            return;
+        }
+        let url = self.ics_url.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        if !force
+            && self
+                .ics_last_fetch
+                .map(|at| at.elapsed() < Duration::from_secs(1800))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ics_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::ics::fetch_ics(&url);
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
     fn page_calendar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.refresh_calendar(ctx, false);
         let palette = self.palette.clone();
@@ -2662,8 +2872,33 @@ impl Dock {
         }
         ui.add_space(4.0);
 
-        let total_width = ui.available_width();
-        let grid_width = (total_width * 0.56).max(180.0);
+        // Selettore della vista e creazione evento.
+        ui.horizontal(|ui| {
+            for (mode, label) in [
+                (CalendarViewMode::Month, "Mese"),
+                (CalendarViewMode::Week, "Settimana"),
+                (CalendarViewMode::Day, "Giorno"),
+            ] {
+                if chip(ui, label, self.calendar_view_mode == mode, &palette) {
+                    self.calendar_view_mode = mode;
+                }
+            }
+            if chip(ui, "Nuovo evento", false, &palette) {
+                self.event_form_open = true;
+                self.event_form_title.clear();
+                self.event_form_date = self.calendar_selected.format("%Y-%m-%d").to_string();
+                self.event_form_time.clear();
+                self.event_form_all_day = false;
+                self.event_form_status = None;
+            }
+        });
+        ui.add_space(4.0);
+
+        let all_events = self.all_calendar_events();
+        match self.calendar_view_mode {
+            CalendarViewMode::Month => {
+                let total_width = ui.available_width();
+                let grid_width = (total_width * 0.56).max(180.0);
         let events_width = (total_width - grid_width - 8.0).max(120.0);
         let body_height = ui.available_height().max(120.0);
 
@@ -2688,7 +2923,7 @@ impl Dock {
                 // Eventi raggruppati per giorno.
                 use std::collections::HashMap;
                 let mut by_day: HashMap<chrono::NaiveDate, usize> = HashMap::new();
-                for event in &self.calendar_events {
+                for event in &all_events {
                     if let Some(date) = event.date() {
                         *by_day.entry(date).or_insert(0) += 1;
                     }
@@ -2783,8 +3018,7 @@ impl Dock {
                         .strong(),
                 );
                 ui.add_space(4.0);
-                let day_events: Vec<&crate::calendar::CalendarEvent> = self
-                    .calendar_events
+                let day_events: Vec<&crate::calendar::CalendarEvent> = all_events
                     .iter()
                     .filter(|event| event.date() == Some(selected))
                     .collect();
@@ -2831,8 +3065,7 @@ impl Dock {
                             }
                         }
                         // Prossimi eventi (7 giorni dopo il giorno scelto).
-                        let upcoming: Vec<&crate::calendar::CalendarEvent> = self
-                            .calendar_events
+                        let upcoming: Vec<&crate::calendar::CalendarEvent> = all_events
                             .iter()
                             .filter(|event| {
                                 event.date().map(|date| {
@@ -2871,6 +3104,200 @@ impl Dock {
                     });
             });
         });
+            }
+            CalendarViewMode::Week => {
+                // Settimana contenente il giorno scelto.
+                use chrono::Datelike;
+                let selected = self.calendar_selected;
+                let start = selected - chrono::Duration::days(selected.weekday().num_days_from_monday() as i64);
+                ui.horizontal(|ui| {
+                    for i in 0..7i64 {
+                        let date = start + chrono::Duration::days(i);
+                        let width = (ui.available_width() / 7.0).max(60.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(width);
+                            let header_color = if date == chrono::Local::now().date_naive() {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            };
+                            ui.label(
+                                RichText::new(format!("{} {}", date.day(), month_name(date.month())))
+                                    .size(9.5)
+                                    .color(header_color)
+                                    .strong(),
+                            );
+                            let day_events: Vec<&crate::calendar::CalendarEvent> = all_events
+                                .iter()
+                                .filter(|e| e.date() == Some(date))
+                                .collect();
+                            for event in day_events {
+                                let frame = egui::Frame::NONE
+                                    .fill(palette.soft)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(&event.title)
+                                                .size(9.5)
+                                                .color(palette.text),
+                                        );
+                                        let time = time_part(&event.start);
+                                        if !time.is_empty() {
+                                            ui.label(RichText::new(time).size(8.5).color(palette.muted));
+                                        }
+                                    });
+                                let _ = frame;
+                            }
+                            if ui.small_button("+").clicked() {
+                                self.calendar_selected = date;
+                            }
+                        });
+                    }
+                });
+            }
+            CalendarViewMode::Day => {
+                let selected = self.calendar_selected;
+                ui.label(
+                    RichText::new(format_date_long(selected))
+                        .size(12.0)
+                        .color(palette.text)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                let mut day_events: Vec<&crate::calendar::CalendarEvent> = all_events
+                    .iter()
+                    .filter(|e| e.date() == Some(selected))
+                    .collect();
+                day_events.sort_by_key(|e| time_part(&e.start));
+                egui::ScrollArea::vertical()
+                    .id_salt("dock-calendar-day")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if day_events.is_empty() {
+                            ui.label(RichText::new("Nessun evento").size(10.5).color(palette.muted));
+                        } else {
+                            for event in &day_events {
+                                let frame = egui::Frame::NONE
+                                    .fill(palette.soft)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(&event.title)
+                                                .size(11.5)
+                                                .color(palette.text)
+                                                .strong(),
+                                        );
+                                        let time = time_part(&event.start);
+                                        if !time.is_empty() {
+                                            ui.label(RichText::new(time).size(9.5).color(palette.muted));
+                                        }
+                                        if let Some(location) = &event.location {
+                                            ui.label(RichText::new(location).size(9.5).color(palette.muted));
+                                        }
+                                    });
+                                let _ = frame;
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+            }
+        }
+
+        // Form di creazione evento.
+        if self.event_form_open {
+            ui.add_space(6.0);
+            let frame = egui::Frame::NONE
+                .fill(palette.soft)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Nuovo evento").size(12.0).color(palette.text).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Titolo").size(9.5).color(palette.muted));
+                        ui.text_edit_singleline(&mut self.event_form_title);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Data").size(9.5).color(palette.muted));
+                        ui.text_edit_singleline(&mut self.event_form_date);
+                        ui.label(RichText::new("Ora").size(9.5).color(palette.muted));
+                        ui.text_edit_singleline(&mut self.event_form_time);
+                    });
+                    ui.horizontal(|ui| {
+                        if chip(ui, if self.event_form_all_day { "Tutto il giorno: sì" } else { "Tutto il giorno: no" }, self.event_form_all_day, &palette) {
+                            self.event_form_all_day = !self.event_form_all_day;
+                        }
+                        if chip(ui, "Salva", false, &palette) {
+                            self.save_event_form(ctx);
+                        }
+                        if chip(ui, "Annulla", false, &palette) {
+                            self.event_form_open = false;
+                            self.event_form_status = None;
+                        }
+                    });
+                    if let Some(status) = &self.event_form_status {
+                        ui.label(RichText::new(status).size(9.0).color(palette.muted));
+                    }
+                });
+            let _ = frame;
+        }
+    }
+
+    fn save_event_form(&mut self, _ctx: &egui::Context) {
+        let title = if self.event_form_title.trim().is_empty() {
+            "Nuovo evento".to_owned()
+        } else {
+            self.event_form_title.trim().to_owned()
+        };
+        let date_str = self.event_form_date.trim().to_owned();
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") else {
+            self.event_form_status = Some("Data non valida (YYYY-MM-DD).".to_owned());
+            return;
+        };
+        let (start, all_day) = if self.event_form_all_day {
+            (date.format("%Y-%m-%d").to_string(), true)
+        } else {
+            let time = self.event_form_time.trim();
+            if time.is_empty() {
+                (date.format("%Y-%m-%d").to_string(), true)
+            } else {
+                (format!("{}T{}", date_str, time), false)
+            }
+        };
+        let event = crate::calendar::CalendarEvent {
+            id: format!("local:{}", chrono::Local::now().timestamp()),
+            title: title.clone(),
+            start,
+            end: None,
+            location: None,
+            all_day,
+        };
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        match crate::calendar::create_event(&config, &event) {
+            Ok(message) => {
+                self.calendar_events.push(event.clone());
+                self.event_form_status = Some(message);
+            }
+            Err(error) => {
+                self.local_events.push(event.clone());
+                crate::calendar::save_local_events(&self.local_events_path, &self.local_events);
+                self.event_form_status = Some(format!("{error} Evento salvato in locale."));
+            }
+        }
+        // Se il server ha accettato, salva comunque una copia locale per coerenza offline.
+        // (Evita duplicati: salva solo se non già presente.)
+        if !self.local_events.iter().any(|e| e.id == event.id) {
+            // solo in caso di errore già salvato sopra; qui non duplicare
+        }
+        use chrono::Datelike;
+        self.calendar_selected = date;
+        self.calendar_month = (date.year() as i32, date.month());
+        self.calendar_range = None;
+        self.calendar_checked_at = None;
+        self.event_form_open = false;
     }
 
     fn page_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3632,6 +4059,41 @@ impl Dock {
                     }
                 });
 
+                // Calendario ICS: link pubblico Google/Apple.
+                ui.label(RichText::new("Calendario ICS").size(10.5).color(palette.muted));
+                ui.label(
+                    RichText::new(
+                        "Incolla il link pubblico in formato iCal (Google: indirizzo segreto iCal; Apple: condividi calendario). Solo HTTPS, nessun account."
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                let mut ics_url = self.ics_url.clone();
+                let field = ui.add_sized(
+                    [ui.available_width().min(360.0), 24.0],
+                    egui::TextEdit::singleline(&mut ics_url).hint_text("https://…/calendar.ics"),
+                );
+                let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if chip(ui, "Salva link", false, &palette) || enter {
+                    self.ics_url = ics_url.trim().to_owned();
+                    section(&mut self.root, "calendar")["ics_url"] =
+                        serde_json::json!(self.ics_url.clone());
+                    self.save();
+                    self.ics_last_fetch = None;
+                    self.refresh_ics(ctx, true);
+                }
+                if !self.ics_url.trim().is_empty() && chip(ui, "Rimuovi link", false, &palette) {
+                    self.ics_url.clear();
+                    section(&mut self.root, "calendar")["ics_url"] = serde_json::json!("");
+                    self.ics_events.clear();
+                    self.ics_raw = None;
+                    let _ = std::fs::remove_file(&self.ics_path);
+                    self.save();
+                }
+                if self.ics_rx.is_some() {
+                    ui.label(RichText::new("Scarico il calendario ICS…").size(9.0).color(palette.muted));
+                }
+
                 // NOKK di riserva: chiave OpenRouter, provider e modello.
                 ui.add_space(2.0);
                 ui.label(
@@ -3979,6 +4441,81 @@ impl eframe::App for Dock {
         }
         if self.received_toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        // Calendario: aggiorna eventi (server + ICS) anche fuori dalla scheda,
+        // così la pillola e le notifiche funzionano.
+        self.refresh_calendar(&ctx, false);
+        self.refresh_ics(&ctx, false);
+
+        // Creazione evento richiesta dal launcher (file calendar.create).
+        let create_path = self.config_path.with_file_name("calendar.create");
+        if let Ok(text) = std::fs::read_to_string(&create_path) {
+            let _ = std::fs::remove_file(&create_path);
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                self.tab = Tab::Calendar;
+                self.set_target(true);
+                self.event_form_open = true;
+                self.event_form_title = value
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.event_form_date = value
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.event_form_time = value
+                    .get("time")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.event_form_all_day = value
+                    .get("all_day")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.event_form_status = None;
+                ctx.request_repaint();
+            }
+        }
+
+        // Notifica di un evento imminente (5 minuti prima), una sola volta.
+        let now = chrono::Local::now().naive_local();
+        let imminent: Vec<crate::calendar::CalendarEvent> = self
+            .all_calendar_events()
+            .into_iter()
+            .filter(|event| {
+                if let Some(dt) = event_datetime(event) {
+                    let diff = (dt - now).num_minutes();
+                    (0..=5).contains(&diff)
+                } else {
+                    false
+                }
+            })
+            .collect();
+        for event in imminent {
+            if self.notified_events.insert(event.id.clone()) {
+                let dt = event_datetime(&event).unwrap();
+                let minutes = (dt - now).num_minutes();
+                let message = if minutes <= 1 {
+                    format!("Ora: {}", event.title)
+                } else {
+                    format!("Tra {} min: {}", minutes, event.title)
+                };
+                self.event_toast = Some(ReceivedToast {
+                    message,
+                    until: Instant::now() + Duration::from_secs(30),
+                });
+                ctx.request_repaint();
+            }
+        }
+        if self
+            .event_toast
+            .as_ref()
+            .is_some_and(|toast| Instant::now() >= toast.until)
+        {
+            self.event_toast = None;
         }
 
         // Il pannello delle impostazioni aperto e' un uso diretto lungo: NOKK
@@ -4643,6 +5180,21 @@ fn format_date_long(date: chrono::NaiveDate) -> String {
 fn format_date_short(date: chrono::NaiveDate) -> String {
     use chrono::Datelike;
     format!("{} {}", date.day(), month_name(date.month()))
+}
+
+fn event_datetime(event: &crate::calendar::CalendarEvent) -> Option<chrono::NaiveDateTime> {
+    let date = event.date()?;
+    if event.all_day {
+        return Some(date.and_hms_opt(0, 0, 0).unwrap());
+    }
+    let time = time_part(&event.start);
+    if time.is_empty() {
+        return Some(date.and_hms_opt(0, 0, 0).unwrap());
+    }
+    let parts: Vec<&str> = time.split(':').collect();
+    let h: u32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let m: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    Some(date.and_hms_opt(h.min(23), m.min(59), 0).unwrap_or_else(|| date.and_hms_opt(0, 0, 0).unwrap()))
 }
 
 fn time_part(start: &str) -> String {

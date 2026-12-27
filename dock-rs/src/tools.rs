@@ -635,6 +635,217 @@ fn find_last_separator(text: &str, separator: &str) -> Option<(usize, usize)> {
 }
 
 /// Riconosce «10 km in miglia», «72 f in c», «1 gb in mb», «u 10km mi».
+/// Estrae un evento (titolo, data, ora opzionale) da un testo in italiano.
+/// Restituisce `None` se non c'è una data riconoscibile.
+pub fn parse_calendar_event(
+    query: &str,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<(String, String, Option<String>)> {
+    use chrono::Datelike;
+    let raw = query.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_lowercase();
+    let today = now.date_naive();
+
+    // Data.
+    let mut date: Option<chrono::NaiveDate> = None;
+    // Parole chiave semplici.
+    if lower.contains("dopodomani") {
+        date = Some(today + chrono::Duration::days(2));
+    } else if lower.contains("domani") {
+        date = Some(today + chrono::Duration::days(1));
+    } else if lower.contains("oggi") {
+        date = Some(today);
+    }
+    // "tra X giorni"
+    if date.is_none() {
+        if let Some(rest) = lower.strip_prefix("tra ") {
+            if let Some(num_str) = rest.split_whitespace().next() {
+                if let Ok(days) = num_str.parse::<i64>() {
+                    date = Some(today + chrono::Duration::days(days));
+                }
+            }
+        }
+    }
+    // Giorni della settimana.
+    if date.is_none() {
+        let map = [
+            ("lunedì", chrono::Weekday::Mon),
+            ("lunedi", chrono::Weekday::Mon),
+            ("martedì", chrono::Weekday::Tue),
+            ("martedi", chrono::Weekday::Tue),
+            ("mercoledì", chrono::Weekday::Wed),
+            ("mercoledi", chrono::Weekday::Wed),
+            ("giovedì", chrono::Weekday::Thu),
+            ("giovedi", chrono::Weekday::Thu),
+            ("venerdì", chrono::Weekday::Fri),
+            ("venerdi", chrono::Weekday::Fri),
+            ("sabato", chrono::Weekday::Sat),
+            ("domenica", chrono::Weekday::Sun),
+        ];
+        for (name, wd) in map {
+            if lower.contains(name) {
+                // Cerca un giorno del mese associato ("venerdì 10").
+                let day_number = raw
+                    .split_whitespace()
+                    .filter_map(|t| t.trim_matches(|c: char| !c.is_numeric()).parse::<u32>().ok())
+                    .find(|n| (1..=31).contains(n));
+                if let Some(day) = day_number {
+                    let mut d = today;
+                    while d <= today + chrono::Duration::days(62) {
+                        if d.day() == day && d.weekday() == wd {
+                            date = Some(d);
+                            break;
+                        }
+                        d = d + chrono::Duration::days(1);
+                    }
+                    if date.is_none() {
+                        // ripiega sul prossimo weekday
+                        let mut d2 = today;
+                        while d2.weekday() != wd && d2 <= today + chrono::Duration::days(14) {
+                            d2 = d2 + chrono::Duration::days(1);
+                        }
+                        if d2.weekday() == wd {
+                            date = Some(d2);
+                        }
+                    }
+                } else {
+                    let mut d = today;
+                    while d.weekday() != wd && d <= today + chrono::Duration::days(14) {
+                        d = d + chrono::Duration::days(1);
+                    }
+                    if d.weekday() == wd {
+                        date = Some(d);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // Data numerica gg/mm o gg-mm o gg.mm
+    if date.is_none() {
+        for token in raw.split_whitespace() {
+            let token = token.trim_matches(|c: char| !c.is_alphanumeric());
+            let parts: Vec<&str> = if token.contains('/') {
+                token.split('/').collect()
+            } else if token.contains('-') && token.chars().filter(|c| c.is_ascii_digit()).count() >= 3 {
+                token.split('-').collect()
+            } else if token.contains('.') {
+                token.split('.').collect()
+            } else {
+                Vec::new()
+            };
+            if parts.len() == 2 {
+                if let (Ok(day), Ok(month)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                    if (1..=31).contains(&day) && (1..=12).contains(&month) {
+                        let year = today.year();
+                        if let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
+                            date = Some(if d < today {
+                                chrono::NaiveDate::from_ymd_opt(year + 1, month, day).unwrap_or(d)
+                            } else {
+                                d
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Giorno del mese con nome del giorno: "venerdì 10"
+    if date.is_none() {
+        // cerca un numero isolato dopo un giorno della settimana già gestito sopra (no-op)
+    }
+
+    let date = date?;
+
+    // Ora.
+    let mut time: Option<String> = None;
+    // "alle 18", "alle 18:30", "ore 9"
+    let lower_tokens: Vec<&str> = lower.split_whitespace().collect();
+    for (i, token) in lower_tokens.iter().enumerate() {
+        if (*token == "alle" || *token == "ore") && i + 1 < lower_tokens.len() {
+            let next = lower_tokens[i + 1].trim_matches(|c: char| c == ',' || c == '.' || c == ';');
+            if let Some(parsed) = parse_time_token(next) {
+                time = Some(parsed);
+                break;
+            }
+        }
+    }
+    // Token "HH:MM" autonomo.
+    if time.is_none() {
+        for token in &lower_tokens {
+            let t = token.trim_matches(|c: char| c == ',' || c == '.' || c == ';');
+            if let Some(parsed) = parse_time_token(t) {
+                // evita di prendere numeri di data già usati
+                time = Some(parsed);
+                break;
+            }
+        }
+    }
+
+    // Titolo: rimuove parole di data e ora dal testo originale.
+    let mut title_tokens: Vec<&str> = raw.split_whitespace().collect();
+    // rimuovi token contenenti parole chiave data
+    let date_words = [
+        "oggi", "domani", "dopodomani", "lunedì", "lunedi", "martedì", "martedi", "mercoledì",
+        "mercoledi", "giovedì", "giovedi", "venerdì", "venerdi", "sabato", "domenica",
+    ];
+    title_tokens.retain(|t| {
+        let l = t.to_lowercase();
+        if date_words.iter().any(|w| l.contains(w)) {
+            return false;
+        }
+        if l == "alle" || l == "ore" || l == "tra" {
+            return false;
+        }
+        if parse_time_token(&l).is_some() {
+            return false;
+        }
+        // rimuovi numeri di data gg/mm
+        if l.contains('/') || l.contains('-') {
+            let parts: Vec<&str> = if l.contains('/') { l.split('/').collect() } else { l.split('-').collect() };
+            if parts.len() == 2 && parts.iter().all(|p| p.chars().all(char::is_numeric)) {
+                return false;
+            }
+        }
+        true
+    });
+    let title = title_tokens.join(" ").trim().to_owned();
+    let title = if title.is_empty() {
+        "Nuovo evento".to_owned()
+    } else {
+        title
+    };
+
+    Some((title, date.format("%Y-%m-%d").to_string(), time))
+}
+
+fn parse_time_token(token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.contains(':') {
+        let parts: Vec<&str> = token.split(':').collect();
+        if parts.len() == 2 {
+            let h: u32 = parts[0].parse().ok()?;
+            let m: u32 = parts[1].parse().ok()?;
+            if h < 24 && m < 60 {
+                return Some(format!("{:02}:{:02}", h, m));
+            }
+        }
+        return None;
+    }
+    // numero semplice -> ora
+    if token.chars().all(char::is_numeric) {
+        let h: u32 = token.parse().ok()?;
+        if h < 24 {
+            return Some(format!("{:02}:00", h));
+        }
+    }
+    None
+}
+
 pub fn parse_conversion(query: &str) -> Option<Conversion> {
     let raw = query.trim();
     let lower = raw.to_lowercase();

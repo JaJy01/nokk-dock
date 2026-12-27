@@ -17,6 +17,7 @@ mod assistant;
 mod ask;
 mod calendar;
 mod capture;
+mod ics;
 mod data;
 mod desktop;
 mod dock;

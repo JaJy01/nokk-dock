@@ -1411,6 +1411,12 @@ pub enum CmdAction {
     ReceivedMarkRead,
     /// Apre la finestra per inviare file o testo a un contatto NOKK.
     SendFile,
+    /// Apre il calendario con un evento precompilato (dal launcher).
+    CalendarCreate {
+        title: String,
+        date: String,
+        time: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2109,6 +2115,28 @@ pub fn build_results_full(
     let mut is_tool = false;
 
     if !raw.is_empty() {
+        // Creazione evento dal launcher ("domani alle 18 dentista").
+        if let Some((title, date, time)) = tools::parse_calendar_event(raw, chrono::Local::now()) {
+            let time_label = time.clone().unwrap_or_else(|| "tutto il giorno".to_owned());
+            items.push(dynamic_item(
+                &format!("calendar-create:{}", raw),
+                format!("Nuovo evento: {}", title),
+                format!("{} · {}", date, time_label),
+                "EV",
+                "Calendario",
+                words(&["evento", "calendario", "appuntamento", "nuovo"]),
+                CmdAction::CalendarCreate {
+                    title: title.clone(),
+                    date: date.clone(),
+                    time: time.clone(),
+                },
+                None,
+                order,
+                1490.0,
+                None,
+            ));
+            order += 1;
+        }
         let (tool_items, tool_matched) =
             tools::dynamic_items(raw, root, chrono::Local::now(), &mut order);
         if tool_matched {
@@ -3154,6 +3182,17 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
         CmdAction::SendFile => ExecOutcome::Stay(
             "Apri «Invia file» per mandare un file o del testo a un contatto NOKK.".to_owned(),
         ),
+        CmdAction::CalendarCreate { title, date, time } => {
+            let path = config_path.with_file_name("calendar.create");
+            let payload = serde_json::json!({
+                "title": title,
+                "date": date,
+                "time": time,
+                "all_day": time.is_none(),
+            });
+            let _ = std::fs::write(&path, payload.to_string());
+            ExecOutcome::Close
+        }
     }
 }
 
