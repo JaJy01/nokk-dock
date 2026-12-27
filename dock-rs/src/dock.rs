@@ -28,6 +28,13 @@ const DEFAULT_MARGIN: f32 = 6.0;
 const COLLAPSE_AFTER: Duration = Duration::from_millis(450);
 /// Durata dell'apertura e della chiusura.
 const OPEN_TIME: f32 = 0.22;
+/// Molla morbida per l'apertura e la chiusura: rigida ma smorzata, così il
+/// notch si muove con naturalezza invece di avanzare a passi uguali.
+const SPRING_STIFFNESS: f32 = 150.0;
+/// Smorzamento della molla: sopra il critico evita oscillazioni vistose.
+const SPRING_DAMPING: f32 = 20.0;
+/// Soglia sotto la quale il valore si considera arrivato.
+const SPRING_EPSILON: f32 = 0.0005;
 /// Quanto cresce il pannello quando mostra le impostazioni.
 const SETTINGS_EXTRA: f32 = 258.0;
 /// Misura della finestrella che a schermo intero mostra solo il microfono attivo.
@@ -372,6 +379,22 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Avanza una molla smorzata di un passo `dt` (in secondi) verso `target`.
+/// Aggiorna valore e velocità sul posto: morbida in entrata e in uscita,
+/// senza scatti, e si ferma quando è abbastanza vicina.
+pub(crate) fn spring_step(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) {
+    let dt = dt.clamp(0.001, 0.05);
+    let acceleration = (target - *value) * SPRING_STIFFNESS - *velocity * SPRING_DAMPING;
+    *velocity += acceleration * dt;
+    // La velocità non deve crescere senza limite se il fotogramma è lento.
+    *velocity = velocity.clamp(-8.0, 8.0);
+    *value += *velocity * dt;
+    if (*value - target).abs() < SPRING_EPSILON && velocity.abs() < SPRING_EPSILON {
+        *value = target;
+        *velocity = 0.0;
+    }
+}
+
 fn prune(color: Color32, toward: Color32, amount: f32) -> Color32 {
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
     Color32::from_rgb(
@@ -511,10 +534,14 @@ pub struct Dock {
     tabs: Vec<Tab>,
     /// 0 = pillola, 1 = pannello aperto: è il valore che si anima.
     open: f32,
+    /// Velocità della molla dell'apertura.
+    open_velocity: f32,
     /// Dove sta andando l'animazione.
     target_open: bool,
     /// 0 = altezza normale, 1 = altezza delle impostazioni.
     settings_open: f32,
+    /// Velocità della molla dell'altezza delle impostazioni.
+    settings_open_velocity: f32,
     /// Ultima dimensione chiesta alla finestra.
     size: Vec2,
     /// Ultima ordinata chiesta alla finestra (distanza dal bordo dello schermo).
@@ -654,8 +681,10 @@ impl Dock {
             tab: tabs[0],
             tabs,
             open: 0.0,
+            open_velocity: 0.0,
             target_open: false,
             settings_open: 0.0,
+            settings_open_velocity: 0.0,
             size: layout.compact_window(),
             window_y: 0.0,
             hidden: false,
@@ -797,25 +826,35 @@ impl Dock {
         // Passo costante nel tempo, poi la curva morbida la dà `smooth`: così
         // l'animazione dura sempre gli stessi millisecondi.
         let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.05);
-        let step = dt / OPEN_TIME;
         let open_goal = if self.target_open { 1.0 } else { 0.0 };
         let height_goal = if self.tab == Tab::Settings { 1.0 } else { 0.0 };
         let mut moving = false;
-        for (value, goal) in [
-            (&mut self.open, open_goal),
-            (&mut self.settings_open, height_goal),
-        ] {
-            if *value != goal {
-                *value = if *value < goal {
-                    (*value + step).min(goal)
-                } else {
-                    (*value - step).max(goal)
-                };
-                moving = true;
-            }
+        let open_before = self.open;
+        spring_step(&mut self.open, &mut self.open_velocity, open_goal, dt);
+        if (self.open - open_before).abs() > SPRING_EPSILON
+            || self.open_velocity.abs() > SPRING_EPSILON
+            || (self.open - open_goal).abs() > SPRING_EPSILON
+        {
+            moving = true;
+        }
+        let settings_before = self.settings_open;
+        spring_step(
+            &mut self.settings_open,
+            &mut self.settings_open_velocity,
+            height_goal,
+            dt,
+        );
+        if (self.settings_open - settings_before).abs() > SPRING_EPSILON
+            || self.settings_open_velocity.abs() > SPRING_EPSILON
+            || (self.settings_open - height_goal).abs() > SPRING_EPSILON
+        {
+            moving = true;
         }
         if moving {
+            // Animazione a 60 fps o più: si chiede il fotogramma successivo
+            // subito, senza aspettare eventi.
             ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         // La finestra passa subito alla misura piena e ci resta finché
@@ -4302,5 +4341,52 @@ mod layout_tests {
         }));
         assert!(layout.expanded.x >= layout.compact.x);
         assert!(layout.expanded.y >= layout.compact.y + 90.0);
+    }
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use super::*;
+
+    #[test]
+    fn spring_step_moves_toward_target() {
+        let mut value = 0.0;
+        let mut velocity = 0.0;
+        spring_step(&mut value, &mut velocity, 1.0, 0.016);
+        assert!(value > 0.0);
+        assert!(value < 1.0);
+    }
+
+    #[test]
+    fn spring_step_snaps_when_close() {
+        let mut value = 0.9999;
+        let mut velocity = 0.0;
+        spring_step(&mut value, &mut velocity, 1.0, 0.016);
+        assert_eq!(value, 1.0);
+        assert_eq!(velocity, 0.0);
+    }
+
+    #[test]
+    fn spring_step_reaches_target_in_finite_time() {
+        let mut value = 0.0;
+        let mut velocity = 0.0;
+        for _ in 0..200 {
+            spring_step(&mut value, &mut velocity, 1.0, 0.016);
+        }
+        assert!((value - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn spring_step_does_not_overshoot_forever() {
+        let mut value = 0.0;
+        let mut velocity = 0.0;
+        let mut max = 0.0f32;
+        for _ in 0..100 {
+            spring_step(&mut value, &mut velocity, 1.0, 0.016);
+            if value > max {
+                max = value;
+            }
+        }
+        assert!(max < 1.3);
     }
 }
