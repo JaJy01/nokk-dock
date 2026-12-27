@@ -600,6 +600,11 @@ pub struct Dock {
     /// Microfoni del PC: si leggono quando si apre la scheda Impostazioni.
     mics: Vec<String>,
     mics_loaded: bool,
+    /// Stato dell'assistente nel notch (ascolto/pensiero/parola).
+    assistant_state: crate::assistant::AssistantState,
+    /// Animazione (molla) dell'indicatore dell'assistente nel notch.
+    assistant_pulse: f32,
+    assistant_pulse_velocity: f32,
     /// Prova dal vivo in corso o appena finita (wake word / livello).
     voice_test: Option<Arc<Mutex<VoiceTest>>>,
     /// In attesa dei tasti per la scorciatoia del launcher.
@@ -722,6 +727,9 @@ impl Dock {
             mics: Vec::new(),
             mics_loaded: false,
             voice_test: None,
+            assistant_state: crate::assistant::AssistantState::Idle,
+            assistant_pulse: 0.0,
+            assistant_pulse_velocity: 0.0,
             hotkey_capture: false,
             extensions: Vec::new(),
             extensions_loaded: false,
@@ -847,6 +855,21 @@ impl Dock {
         if (self.settings_open - settings_before).abs() > SPRING_EPSILON
             || self.settings_open_velocity.abs() > SPRING_EPSILON
             || (self.settings_open - height_goal).abs() > SPRING_EPSILON
+        {
+            moving = true;
+        }
+        // Molla dell'indicatore dell'assistente: si accende quando è attivo.
+        let assistant_goal = if self.assistant_state.is_active() { 1.0 } else { 0.0 };
+        let pulse_before = self.assistant_pulse;
+        spring_step(
+            &mut self.assistant_pulse,
+            &mut self.assistant_pulse_velocity,
+            assistant_goal,
+            dt,
+        );
+        if (self.assistant_pulse - pulse_before).abs() > SPRING_EPSILON
+            || self.assistant_pulse_velocity.abs() > SPRING_EPSILON
+            || (self.assistant_pulse - assistant_goal).abs() > SPRING_EPSILON
         {
             moving = true;
         }

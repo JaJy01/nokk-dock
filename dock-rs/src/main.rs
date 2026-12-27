@@ -13,6 +13,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod api;
+mod assistant;
 mod ask;
 mod capture;
 mod data;
