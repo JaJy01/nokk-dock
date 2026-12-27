@@ -191,6 +191,7 @@ mod sys {
             win_ini: u32,
         ) -> i32;
         pub fn GetDpiForSystem() -> u32;
+        pub fn GetDpiForWindow(hwnd: *mut core::ffi::c_void) -> u32;
         pub fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
     }
 
@@ -321,73 +322,21 @@ static SMALL_APPLIED: std::sync::Mutex<
     Option<(isize, u8, i32, i32, i32, i32, std::time::Instant)>,
 > = std::sync::Mutex::new(None);
 
-/// Ultima regione applicata alla finestra: il ritaglio si aggiorna solo
-/// quando cambia davvero (misura, raggio o angoli).
-#[cfg(windows)]
-static CLIP_APPLIED: std::sync::Mutex<Option<(isize, i32, i32, i32, i32, i32)>> =
-    std::sync::Mutex::new(None);
+
 
 /// Ritaglia la finestra sulla forma arrotondata del pannello: fuori da lì la
-/// finestra non esiste, quindi gli angoli mostrano sempre lo sfondo anche se
-/// il driver (HDR/AMD) ignora l'alpha del contenuto OpenGL.
+/// Niente ritaglio con regione finestra: la regione è a 1 bit e taglierebbe gli
+/// angoli arrotondati con bordi a scala, rovinando l'antialias. Gli angoli si
+/// disegnano con egui a piena risoluzione, sulla finestra trasparente.
 #[cfg(windows)]
 pub fn clip_rounded(
-    frame: &mut eframe::Frame,
-    ctx: &eframe::egui::Context,
-    origin: eframe::egui::Rect,
-    panel: eframe::egui::Rect,
-    radius: f32,
-    square_top: bool,
+    _frame: &mut eframe::Frame,
+    _ctx: &eframe::egui::Context,
+    _origin: eframe::egui::Rect,
+    _panel: eframe::egui::Rect,
+    _radius: f32,
+    _square_top: bool,
 ) {
-    let Some(hwnd) = window_hwnd(frame) else {
-        return;
-    };
-    let scale = ctx.pixels_per_point();
-    let left = ((panel.left() - origin.left()) * scale).round() as i32;
-    let top = ((panel.top() - origin.top()) * scale).round() as i32;
-    let right = ((panel.right() - origin.left()) * scale).round() as i32;
-    let bottom = ((panel.bottom() - origin.top()) * scale).round() as i32;
-    if right - left < 2 || bottom - top < 2 {
-        return;
-    }
-    let r = (radius * scale).round().max(0.0) as i32;
-    let key = (hwnd as isize, left, top, right, bottom, r);
-    {
-        let last = CLIP_APPLIED
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if *last == Some(key) {
-            return;
-        }
-    }
-    unsafe {
-        let region = if r > 0 {
-            sys::CreateRoundRectRgn(left, top, right, bottom, r * 2, r * 2)
-        } else {
-            sys::CreateRectRgn(left, top, right, bottom)
-        };
-        if region.is_null() {
-            return;
-        }
-        let mut final_region = region;
-        if square_top && r > 0 {
-            let strip = sys::CreateRectRgn(left, top, right, top + r);
-            if !strip.is_null() {
-                sys::CombineRgn(region, region, strip, sys::RGN_OR);
-                sys::DeleteObject(strip);
-            }
-        }
-        if sys::SetWindowRgn(hwnd, final_region, 1) == 0 {
-            sys::DeleteObject(final_region);
-            final_region = std::ptr::null_mut();
-        }
-        if !final_region.is_null() {
-            let mut last = CLIP_APPLIED
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *last = Some(key);
-        }
-    }
 }
 
 #[cfg(not(windows))]
@@ -1540,6 +1489,27 @@ pub fn scale_factor() -> f32 {
 
 #[cfg(not(windows))]
 pub fn scale_factor() -> f32 {
+    1.0
+}
+
+/// Fattore di scala del monitor su cui si trova la finestra (96 dpi = 1.0).
+/// Più preciso di `scale_factor` (che è il DPI di sistema): segue lo schermo
+/// vero della finestra, anche se la dock viene spostata.
+#[cfg(windows)]
+pub fn window_scale_factor(frame: &mut eframe::Frame) -> f32 {
+    let Some(hwnd) = window_hwnd(frame) else {
+        return scale_factor();
+    };
+    let dpi = unsafe { sys::GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        scale_factor()
+    } else {
+        (dpi as f32 / 96.0).max(1.0)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_scale_factor(_frame: &mut eframe::Frame) -> f32 {
     1.0
 }
 

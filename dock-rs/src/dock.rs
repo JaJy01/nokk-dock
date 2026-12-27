@@ -680,6 +680,14 @@ impl Dock {
             style.spacing.item_spacing = Vec2::new(8.0, 8.0);
             style.visuals.panel_fill = Color32::TRANSPARENT;
         });
+        // Disegna alla risoluzione fisica del monitor su cui sta la finestra,
+        // così il bordo e gli angoli arrotondati non vengono stirati.
+        cc.egui_ctx
+            .set_pixels_per_point(crate::native::scale_factor());
+        cc.egui_ctx.tessellation_options_mut(|options| {
+            options.feathering = true;
+            options.feathering_size_in_pixels = 1.0;
+        });
         // Su Windows l'icona vicino all'orologio: il dock non sta nella barra
         // delle applicazioni, ma nella tray.
         crate::native::start_tray(&cc.egui_ctx);
@@ -3460,6 +3468,9 @@ impl eframe::App for Dock {
         // La cornice che il sistema disegna attorno alla finestra non c'entra
         // con la pillola: si spegne (e si tiene spenta) a ogni fotogramma.
         crate::native::quiet_frame(frame);
+        // Scala reale del monitor su cui è la finestra: si aggiorna se la dock
+        // viene spostata su un altro schermo.
+        ctx.set_pixels_per_point(crate::native::window_scale_factor(frame));
         // Finestra strumento: il dock non compare in Alt+Tab.
         crate::native::tool_window(frame);
         // L'orologio deve avanzare anche senza eventi; mentre suona la musica

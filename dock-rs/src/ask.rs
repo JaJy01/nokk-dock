@@ -552,6 +552,12 @@ impl AskApp {
             style.visuals.selection.bg_fill = Color32::from_rgb(0x2a, 0x2a, 0x30);
             style.visuals.panel_fill = Color32::TRANSPARENT;
         });
+        cc.egui_ctx
+            .set_pixels_per_point(crate::native::scale_factor());
+        cc.egui_ctx.tessellation_options_mut(|options| {
+            options.feathering = true;
+            options.feathering_size_in_pixels = 1.0;
+        });
         let api = ApiConfig::from_value(&root);
         let voice_cfg = crate::voice::VoiceConfig::from_value(&root);
         let (attachment, image) = match args.image.as_deref() {
@@ -1265,6 +1271,7 @@ impl eframe::App for AskApp {
         let ctx = ui.ctx().clone();
         // Anche questa finestra sta senza cornice né ombra di sistema.
         crate::native::quiet_frame(frame);
+        ctx.set_pixels_per_point(crate::native::window_scale_factor(frame));
         if self.small {
             self.refresh_small(&ctx);
             crate::native::small_window(
