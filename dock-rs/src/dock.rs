@@ -3440,6 +3440,10 @@ impl eframe::App for Dock {
                     ctx.request_repaint();
                 }
                 crate::native::TrayAction::Quit => {
+                    // Chiude anche il launcher, se è aperto, con la stessa
+                    // scorciatoia (file «launcher.stop») che usa la scorciatoia.
+                    let stop_path = self.config_path.with_file_name("launcher.stop");
+                    let _ = std::fs::write(&stop_path, "close");
                     crate::native::stop_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     std::process::exit(0);

@@ -1194,6 +1194,12 @@ fn letter_n(px: f32, py: f32) -> bool {
     ((px - nearest_x).powi(2) + (py - nearest_y).powi(2)).sqrt() <= 1.9
 }
 
+/// Coda degli eventi del menu della tray: li raccoglie il gestore, così
+/// `poll_tray` li legge anche quando il ricevitore globale non li consegna.
+#[cfg(windows)]
+static MENU_EVENTS: std::sync::Mutex<Vec<tray_icon::menu::MenuEvent>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Crea l'icona vicino all'orologio (tray) con il menu: apri o chiudi il
 /// pannello, chiedi a NOKK, esci. Vero se l'icona è stata messa.
 #[cfg(windows)]
@@ -1222,8 +1228,33 @@ pub fn start_tray(ctx: &eframe::egui::Context) -> bool {
 
     let repaint = ctx.clone();
     tray_icon::TrayIconEvent::set_event_handler(Some(move |_event| repaint.request_repaint()));
+
+    // Il gestore raccoglie gli eventi del menu in una coda propria: il
+    // ricevitore globale di `tray-icon` non consegna nulla quando è impostato
+    // un gestore, quindi senza questa coda «Esci» non arriverebbe mai.
+    let quit_id = quit.id().clone();
+    let debug_path = crate::api::config_path()
+        .with_file_name("tray-debug.txt");
     let repaint = ctx.clone();
-    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |_event| {
+    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+        let is_quit = event.id == quit_id;
+        // Traccia ogni clic sul menu: se «Esci» non arriva, il file resta vuoto.
+        let line = format!(
+            "{:?} menu-event id={:?} quit={is_quit}\n",
+            std::time::SystemTime::now(),
+            event.id,
+        );
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&debug_path)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(line.as_bytes())
+            });
+        if let Ok(mut queue) = MENU_EVENTS.lock() {
+            queue.push(event);
+        }
         repaint.request_repaint();
     })));
 
@@ -1267,6 +1298,24 @@ pub fn poll_tray() -> Vec<TrayAction> {
         let Some(state) = slot.as_ref() else {
             return actions;
         };
+        // Prima la coda riempita dal gestore (è quella che riceve davvero gli
+        // eventi quando il gestore è impostato), poi il ricevitore globale come
+        // ripiego: non si perdono eventi in nessuno dei due casi.
+        let queued: Vec<tray_icon::menu::MenuEvent> = MENU_EVENTS
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default();
+        for event in queued {
+            if event.id == state.quit {
+                actions.push(TrayAction::Quit);
+            } else if event.id == state.ask {
+                actions.push(TrayAction::Ask);
+            } else if event.id == state.reactivate {
+                actions.push(TrayAction::ReactivateHotkey);
+            } else if event.id == state.toggle {
+                actions.push(TrayAction::Toggle);
+            }
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == state.quit {
                 actions.push(TrayAction::Quit);
