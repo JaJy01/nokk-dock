@@ -1417,6 +1417,10 @@ pub enum CmdAction {
         date: String,
         time: Option<String>,
     },
+    /// Apre il calendario nella dock.
+    CalendarOpen,
+    /// Apre il task manager nella dock.
+    TasksOpen,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1832,6 +1836,40 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             "contatto", "nokk", "transfer", "condividi", "spedisci",
         ]),
         action: CmdAction::SendFile,
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "calendar".to_owned(),
+        title: "Calendario".to_owned(),
+        subtitle: "Apri il calendario nella dock".to_owned(),
+        icon: "CA".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&[
+            "calendario", "calendar", "eventi", "evento", "appuntamento",
+            "agenda", "giorno", "mese", "settimana",
+        ]),
+        action: CmdAction::CalendarOpen,
+        secondary: Vec::new(),
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "tasks".to_owned(),
+        title: "Task".to_owned(),
+        subtitle: "Apri il task manager nella dock".to_owned(),
+        icon: "TK".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&[
+            "task", "tasks", "attività", "attivita", "da fare", "todo",
+            "elenco", "lista", "promemoria",
+        ]),
+        action: CmdAction::TasksOpen,
         secondary: Vec::new(),
         copy: None,
         folder: None,
@@ -3182,6 +3220,16 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
         CmdAction::SendFile => ExecOutcome::Stay(
             "Apri «Invia file» per mandare un file o del testo a un contatto NOKK.".to_owned(),
         ),
+        CmdAction::CalendarOpen => {
+            let path = config_path.with_file_name("calendar.open");
+            let _ = std::fs::write(&path, "{}");
+            ExecOutcome::Close
+        }
+        CmdAction::TasksOpen => {
+            let path = config_path.with_file_name("tasks.open");
+            let _ = std::fs::write(&path, "{}");
+            ExecOutcome::Close
+        }
         CmdAction::CalendarCreate { title, date, time } => {
             let path = config_path.with_file_name("calendar.create");
             let payload = serde_json::json!({
@@ -5224,6 +5272,16 @@ mod tests {
         let rows = crate::news::list_items(&crate::news::News::default(), "0.1.0");
         assert_eq!(rows[0].title, "Aggiorna");
         assert!(rows[0].url.is_none());
+    }
+
+    #[test]
+    fn calendar_and_task_commands_open_the_dock() {
+        let cal = build_results("calendario", &json!({}), &[], None);
+        let calendar = cal.iter().find(|item| item.id == "calendar").expect("Calendario nel launcher");
+        assert!(matches!(calendar.action, CmdAction::CalendarOpen));
+        let tasks = build_results("task", &json!({}), &[], None);
+        let task = tasks.iter().find(|item| item.id == "tasks").expect("Task nel launcher");
+        assert!(matches!(task.action, CmdAction::TasksOpen));
     }
 
     #[test]
