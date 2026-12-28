@@ -3400,9 +3400,8 @@ impl LauncherApp {
         cc.egui_ctx
             .set_pixels_per_point(crate::native::scale_factor());
         cc.egui_ctx.all_styles_mut(|style| {
-            style.visuals.override_text_color = Some(palette.text);
+            palette.apply_to_style(style);
             style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-            style.visuals.panel_fill = Color32::TRANSPARENT;
         });
         let cache = apps_cache_path(&config_path);
         let apps = load_apps_cache(&cache);

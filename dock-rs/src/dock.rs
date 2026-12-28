@@ -476,6 +476,45 @@ impl Palette {
     fn hover(&self) -> Color32 {
         prune(self.soft, self.accent, 0.10)
     }
+
+    /// Applica a uno [`egui::Style`] colori e angoli coerenti con questa
+    /// palette: controlli con fondo scuro, testo leggibile, bordo visibile
+    /// per slider e menu a tendina (anche aperti e al passaggio del mouse).
+    pub(crate) fn apply_to_style(&self, style: &mut egui::Style) {
+        let corner = CornerRadius::same(8);
+        let hover = self.hover();
+        style.visuals.dark_mode = luminance(self.panel) < 0.5;
+        style.visuals.override_text_color = None;
+        style.visuals.panel_fill = Color32::TRANSPARENT;
+        style.visuals.window_fill = self.panel;
+        style.visuals.window_stroke = Stroke::new(1.0, self.border);
+        style.visuals.window_corner_radius = corner;
+        style.visuals.menu_corner_radius = corner;
+        style.visuals.extreme_bg_color = prune(self.panel, self.text, 0.04);
+        style.visuals.faint_bg_color = self.soft;
+        style.visuals.code_bg_color = self.soft;
+        style.visuals.text_edit_bg_color = Some(prune(self.panel, self.text, 0.04));
+        style.visuals.hyperlink_color = self.accent;
+        style.visuals.selection.bg_fill = self.accent;
+        style.visuals.selection.stroke = Stroke::new(1.0, self.on_accent);
+        style.visuals.slider_trailing_fill = true;
+        style.visuals.handle_shape = egui::style::HandleShape::Circle;
+        let make = |bg: Color32, stroke: Color32, fg: Color32| {
+            egui::style::WidgetVisuals {
+                bg_fill: bg,
+                weak_bg_fill: bg,
+                bg_stroke: Stroke::new(1.0, stroke),
+                fg_stroke: Stroke::new(1.0, fg),
+                corner_radius: corner,
+                expansion: 0.0,
+            }
+        };
+        style.visuals.widgets.noninteractive = make(self.soft, self.border, self.text);
+        style.visuals.widgets.inactive = make(self.soft, self.border, self.text);
+        style.visuals.widgets.hovered = make(hover, self.accent, self.text);
+        style.visuals.widgets.active = make(self.accent, self.accent, self.on_accent);
+        style.visuals.widgets.open = make(self.soft, self.accent, self.text);
+    }
 }
 
 // ---------------------------------------------------------------- voce
@@ -760,9 +799,8 @@ impl Dock {
             .unwrap_or(PANEL_RADIUS);
 
         cc.egui_ctx.all_styles_mut(|style| {
-            style.visuals.override_text_color = Some(palette.text);
+            palette.apply_to_style(style);
             style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-            style.visuals.panel_fill = Color32::TRANSPARENT;
         });
         // Disegna alla risoluzione fisica del monitor su cui sta la finestra,
         // così il bordo e gli angoli arrotondati non vengono stirati.
@@ -2057,8 +2095,7 @@ impl Dock {
             .and_then(Value::as_u64)
             .map(|value| value.clamp(8, 34) as u8)
             .unwrap_or(PANEL_RADIUS);
-        let text = self.palette.text;
-        ctx.all_styles_mut(|style| style.visuals.override_text_color = Some(text));
+        ctx.all_styles_mut(|style| self.palette.apply_to_style(style));
     }
 
     /// Scrive `dock.json` com'è adesso nel pannello.

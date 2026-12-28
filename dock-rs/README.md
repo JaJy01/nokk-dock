@@ -7,6 +7,9 @@ leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
 
+**Versione corrente:** 0.3.1 — corretto lo stile dei widget egui (slider e menu
+a tendina leggibili su sfondo scuro, in dock e launcher).
+
 **Stato:** barra e finestra funzionano per intero: pillola compatta con la
 copertina del brano, pannello a schede (musica, meteo, sistema, ora, appunti,
 NOKK), cattura dello schermo con lo scatto già allegato alla domanda. La barra
