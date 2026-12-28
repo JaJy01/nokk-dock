@@ -353,8 +353,8 @@ una voce del registro) i comandi seguenti. La guida completa con tutte le
 scorciatoie e le parole chiave è nel launcher: scrivi **`?`** oppure scegli
 **Aiuto** (Invio apre l'elenco navigabile; Esc torna indietro).
 
-- **Calendario**: «calendario», «eventi», «evento» aprono il calendario nella dock (viste Mese/Settimana/Giorno, eventi dal server NOKK o locali, ICS, avviso evento imminente). Il layout del mese mostra a sinistra il giorno scelto con il suo numero grande e gli eventi, a destra la griglia del mese con il giorno di oggi in un cerchio.
-- **Task**: «task», «attività», «da fare» aprono il task manager nella dock: elenco delle attività con casella per completarle, aggiunta, modifica e cancellazione. Funziona anche senza server, salvando in locale; si sincronizza con `/api/v1/tasks` quando NOKK è raggiungibile.
+- **Calendario**: «calendario», «eventi», «evento» aprono il calendario dentro il launcher con la stessa interfaccia del widget (mese, giorno scelto a sinistra con numero grande ed eventi, griglia a destra con oggi in un cerchio); clic su un giorno aggiorna gli eventi. Dal pannello azioni (Tab) si può aprire la scheda Calendario nella dock. Lettura eventi dal server NOKK, locali e ICS, con aggiornamento dopo le modifiche fatte nella dock.
+- **Task**: «task», «attività», «da fare» aprono il task manager dentro il launcher: elenco delle attività con casella per completarle, aggiunta, modifica e cancellazione. Funziona anche senza server, salvando in locale; si sincronizza con `/api/v1/tasks` quando NOKK è raggiungibile. Dal pannello azioni (Tab) si può aprire la scheda Task nella dock.
 - **Timer e sveglie**: «timer 5 min», «timer 90s», «timer 2 ore», «timer 1 h 30 min»,
   «t 5m»; «sveglia 7:30», «a 07:30», «alarm 7:30» (suona oggi se l'ora è ancora
   avanti, altrimenti domani). I promemoria stanno in `reminders.json` accanto a

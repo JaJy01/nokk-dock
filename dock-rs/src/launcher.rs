@@ -1845,7 +1845,7 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
     push(Command {
         id: "calendar".to_owned(),
         title: "Calendario".to_owned(),
-        subtitle: "Apri il calendario nella dock".to_owned(),
+        subtitle: "Apri il calendario nel launcher".to_owned(),
         icon: "CA".to_owned(),
         category: "NOKK".to_owned(),
         keywords: words(&[
@@ -1853,7 +1853,13 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             "agenda", "giorno", "mese", "settimana",
         ]),
         action: CmdAction::CalendarOpen,
-        secondary: Vec::new(),
+        secondary: vec![SecondaryAction {
+            id: "calendar-dock".to_owned(),
+            title: "Apri nella dock".to_owned(),
+            subtitle: "Apre la scheda Calendario nella dock".to_owned(),
+            icon: "CA".to_owned(),
+            action: CmdAction::CalendarOpen,
+        }],
         copy: None,
         folder: None,
         admin: None,
@@ -1862,7 +1868,7 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
     push(Command {
         id: "tasks".to_owned(),
         title: "Task".to_owned(),
-        subtitle: "Apri il task manager nella dock".to_owned(),
+        subtitle: "Apri il task manager nel launcher".to_owned(),
         icon: "TK".to_owned(),
         category: "NOKK".to_owned(),
         keywords: words(&[
@@ -1870,7 +1876,13 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             "elenco", "lista", "promemoria",
         ]),
         action: CmdAction::TasksOpen,
-        secondary: Vec::new(),
+        secondary: vec![SecondaryAction {
+            id: "tasks-dock".to_owned(),
+            title: "Apri nella dock".to_owned(),
+            subtitle: "Apre la scheda Task nella dock".to_owned(),
+            icon: "TK".to_owned(),
+            action: CmdAction::TasksOpen,
+        }],
         copy: None,
         folder: None,
         admin: None,
@@ -3302,6 +3314,34 @@ struct LauncherApp {
     extensions_at: Instant,
     ext_view: Option<ExtensionView>,
     ext_stack: Vec<ExtensionStackEntry>,
+    // Calendario dentro il launcher (stessa interfaccia della dock).
+    calendar_events: Vec<crate::calendar::CalendarEvent>,
+    calendar_month: (i32, u32),
+    calendar_selected: chrono::NaiveDate,
+    calendar_rx: Option<Receiver<Result<Vec<crate::calendar::CalendarEvent>, String>>>,
+    calendar_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+    calendar_checked_at: Option<Instant>,
+    calendar_notice: Option<String>,
+    local_events: Vec<crate::calendar::CalendarEvent>,
+    local_events_path: PathBuf,
+    ics_url: String,
+    ics_events: Vec<crate::calendar::CalendarEvent>,
+    ics_raw: Option<String>,
+    ics_path: PathBuf,
+    ics_last_fetch: Option<Instant>,
+    ics_rx: Option<Receiver<Result<String, String>>>,
+    // Task manager dentro il launcher.
+    tasks: Vec<crate::tasks::Task>,
+    tasks_path: PathBuf,
+    tasks_rx: Option<Receiver<Result<Vec<crate::tasks::Task>, String>>>,
+    tasks_last_sync: Option<Instant>,
+    tasks_notice: Option<String>,
+    new_task_title: String,
+    new_task_time: String,
+    editing_task: Option<String>,
+    edit_task_title: String,
+    edit_task_due: String,
+    edit_task_priority: u8,
     reminders: Vec<Reminder>,
     reminders_fp: Option<std::time::SystemTime>,
     reminders_at: Instant,
@@ -3395,6 +3435,21 @@ impl LauncherApp {
             .into_iter()
             .map(|item| item.key())
             .collect();
+        let local_events_path = config_path.with_file_name("calendar-local.json");
+        let local_events = crate::calendar::load_local_events(&local_events_path);
+        let ics_url = root
+            .get("calendar")
+            .and_then(|c| c.get("ics_url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let ics_path = config_path.with_file_name("calendar-ics.ics");
+        let tasks_path = config_path.with_file_name("tasks.json");
+        let tasks = crate::tasks::load_local(&tasks_path);
+        let today = chrono::Local::now().date_naive();
+        use chrono::Datelike;
+        let calendar_month = (today.year(), today.month());
+        let calendar_selected = today;
         let mut app = Self {
             palette,
             config,
@@ -3416,6 +3471,32 @@ impl LauncherApp {
             extensions_at: Instant::now() - Duration::from_secs(1),
             ext_view: None,
             ext_stack: Vec::new(),
+            calendar_events: Vec::new(),
+            calendar_month,
+            calendar_selected,
+            calendar_rx: None,
+            calendar_range: None,
+            calendar_checked_at: None,
+            calendar_notice: None,
+            local_events,
+            local_events_path,
+            ics_url,
+            ics_events: Vec::new(),
+            ics_raw: None,
+            ics_path,
+            ics_last_fetch: None,
+            ics_rx: None,
+            tasks,
+            tasks_path,
+            tasks_rx: None,
+            tasks_last_sync: None,
+            tasks_notice: None,
+            new_task_title: String::new(),
+            new_task_time: String::new(),
+            editing_task: None,
+            edit_task_title: String::new(),
+            edit_task_due: String::new(),
+            edit_task_priority: 1,
             reminders: Vec::new(),
             reminders_fp: None,
             reminders_at: Instant::now() - Duration::from_secs(1),
@@ -3764,6 +3845,730 @@ impl LauncherApp {
         ctx.request_repaint();
     }
 
+    fn calendar_grid_bounds(&self) -> (chrono::NaiveDate, chrono::NaiveDate) {
+        use chrono::Datelike;
+        let (year, month) = self.calendar_month;
+        let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+        let leading = first.weekday().num_days_from_monday() as i64;
+        let start = first - chrono::Duration::days(leading);
+        let end = start + chrono::Duration::days(41);
+        (start, end)
+    }
+
+    fn calendar_prev_month(&mut self) {
+        use chrono::Datelike;
+        let (year, month) = self.calendar_month;
+        if month == 1 {
+            self.calendar_month = (year - 1, 12);
+        } else {
+            self.calendar_month = (year, month - 1);
+        }
+        self.calendar_range = None;
+        self.calendar_checked_at = None;
+    }
+
+    fn calendar_next_month(&mut self) {
+        use chrono::Datelike;
+        let (year, month) = self.calendar_month;
+        if month == 12 {
+            self.calendar_month = (year + 1, 1);
+        } else {
+            self.calendar_month = (year, month + 1);
+        }
+        self.calendar_range = None;
+        self.calendar_checked_at = None;
+    }
+
+    fn all_calendar_events(&self) -> Vec<crate::calendar::CalendarEvent> {
+        let mut all = self.calendar_events.clone();
+        all.extend(self.local_events.clone());
+        all.extend(self.ics_events.clone());
+        all
+    }
+
+    fn refresh_calendar(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = None;
+        let mut drop = false;
+        if let Some(rx) = &self.calendar_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.calendar_rx = None;
+        }
+        if let Some(result) = got {
+            self.calendar_rx = None;
+            match result {
+                Ok(events) => {
+                    self.calendar_events = events;
+                    self.calendar_notice = None;
+                }
+                Err(error) => {
+                    self.calendar_events = Vec::new();
+                    self.calendar_notice = Some(format!("{error} Calendario in locale."));
+                }
+            }
+            self.calendar_checked_at = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        if self.calendar_rx.is_some() {
+            return;
+        }
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        if !config.configured() {
+            if self.calendar_notice.is_none() {
+                self.calendar_notice = Some(
+                    "Calendario in locale: configura il server NOKK in dock.json.".to_owned(),
+                );
+            }
+            return;
+        }
+        let (from, to) = self.calendar_grid_bounds();
+        if !force
+            && self.calendar_range == Some((from, to))
+            && self
+                .calendar_checked_at
+                .map(|at| at.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        if self.calendar_notice.is_some()
+            && self
+                .calendar_checked_at
+                .map(|at| at.elapsed() < Duration::from_secs(30))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        self.calendar_range = Some((from, to));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.calendar_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::calendar::fetch_events(&config, from, to);
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
+    fn refresh_ics(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = None;
+        let mut drop = false;
+        if let Some(rx) = &self.ics_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.ics_rx = None;
+        }
+        if let Some(result) = got {
+            self.ics_rx = None;
+            match result {
+                Ok(text) => {
+                    crate::ics::save_cache(&self.ics_path, &text);
+                    self.ics_raw = Some(text.clone());
+                    let today = chrono::Local::now().date_naive();
+                    let end = today + chrono::Duration::days(365);
+                    self.ics_events = crate::ics::parse_ics(&text, today, end);
+                    self.ics_last_fetch = Some(Instant::now());
+                }
+                Err(_) => {
+                    if let Some(cached) = crate::ics::load_cache(&self.ics_path) {
+                        self.ics_raw = Some(cached.clone());
+                        let today = chrono::Local::now().date_naive();
+                        let end = today + chrono::Duration::days(365);
+                        self.ics_events = crate::ics::parse_ics(&cached, today, end);
+                        self.ics_last_fetch = Some(Instant::now());
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        if self.ics_rx.is_some() {
+            return;
+        }
+        let url = self.ics_url.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        if !force
+            && self
+                .ics_last_fetch
+                .map(|at| at.elapsed() < Duration::from_secs(1800))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ics_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::ics::fetch_ics(&url);
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
+    fn refresh_tasks(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = None;
+        let mut drop = false;
+        if let Some(rx) = &self.tasks_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.tasks_rx = None;
+        }
+        if let Some(result) = got {
+            self.tasks_rx = None;
+            match result {
+                Ok(tasks) => {
+                    self.tasks = tasks;
+                    self.tasks_notice = None;
+                    crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                }
+                Err(error) => {
+                    self.tasks_notice = Some(format!("{error} Task in locale."));
+                }
+            }
+            self.tasks_last_sync = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        if self.tasks_rx.is_some() {
+            return;
+        }
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        if !config.configured() {
+            return;
+        }
+        if !force
+            && self
+                .tasks_last_sync
+                .map(|at| at.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let local = self.tasks.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tasks_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = match crate::tasks::sync(&config, &local) {
+                Ok(merged) => Ok(merged),
+                Err(_) => Err("offline".to_owned()),
+            };
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
+    fn open_calendar(&mut self, ctx: &egui::Context) {
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "calendar");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Calendario".to_owned(),
+                extension_id: "calendar".to_owned(),
+                command: "calendar".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        self.local_events = crate::calendar::load_local_events(&self.local_events_path);
+        self.tasks = crate::tasks::load_local(&self.tasks_path);
+        self.refresh_calendar(ctx, false);
+        self.refresh_ics(ctx, false);
+        self.refresh_tasks(ctx, false);
+        self.notice = None;
+        self.notice_warn = false;
+        ctx.request_repaint();
+    }
+
+    fn open_tasks(&mut self, ctx: &egui::Context) {
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "tasks");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Task".to_owned(),
+                extension_id: "tasks".to_owned(),
+                command: "tasks".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        self.tasks = crate::tasks::load_local(&self.tasks_path);
+        self.refresh_tasks(ctx, false);
+        self.notice = None;
+        self.notice_warn = false;
+        ctx.request_repaint();
+    }
+
+    fn render_calendar_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, body: Rect) {
+        self.refresh_calendar(ctx, false);
+        self.refresh_ics(ctx, false);
+        self.refresh_tasks(ctx, false);
+        let palette = self.palette.clone();
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body_ui.set_clip_rect(body);
+        body_ui.horizontal(|ui| {
+            if ui.button("‹").clicked() {
+                self.calendar_prev_month();
+            }
+            use chrono::Datelike;
+            let (year, month) = self.calendar_month;
+            ui.label(
+                egui::RichText::new(format!("{} {}", month_name(month).to_uppercase(), year))
+                    .size(12.0)
+                    .color(palette.text)
+                    .strong(),
+            );
+            if ui.button("›").clicked() {
+                self.calendar_next_month();
+            }
+            let today = chrono::Local::now().date_naive();
+            if ui.button("Oggi").clicked() {
+                use chrono::Datelike;
+                self.calendar_month = (today.year(), today.month());
+                self.calendar_selected = today;
+                self.calendar_range = None;
+                self.calendar_checked_at = None;
+            }
+            if self.calendar_rx.is_some() {
+                ui.label(egui::RichText::new("Carico…").size(9.5).color(palette.muted));
+            }
+            if ui.button("Apri nella dock").clicked() {
+                let path = self.config_path.with_file_name("calendar.open");
+                let _ = std::fs::write(&path, "{}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        if let Some(notice) = &self.calendar_notice {
+            body_ui.label(egui::RichText::new(notice).size(9.0).color(palette.muted));
+        }
+        body_ui.add_space(4.0);
+
+        use chrono::Datelike;
+        let (year, month) = self.calendar_month;
+        let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+        let leading = first.weekday().num_days_from_monday() as usize;
+        let mut days_in_month = 28u32;
+        while chrono::NaiveDate::from_ymd_opt(year, month, days_in_month + 1).is_some() {
+            days_in_month += 1;
+        }
+        let total_cells = ((leading + days_in_month as usize + 6) / 7) * 7;
+        let rows = total_cells / 7;
+        let total_width = body_ui.available_width();
+        let left_width = (total_width * 0.38).max(120.0);
+        let right_width = (total_width - left_width - 8.0).max(140.0);
+        let avail_h = body_ui.available_height().max(120.0);
+        let cell = (right_width / 7.0).floor().max(18.0);
+        let available_for_grid = (avail_h - 36.0).max(60.0);
+        let row_height = (available_for_grid / rows as f32).max(20.0);
+        let all_events = self.all_calendar_events();
+        let mut by_day: std::collections::HashMap<chrono::NaiveDate, usize> =
+            std::collections::HashMap::new();
+        for event in &all_events {
+            if let Some(date) = event.date() {
+                *by_day.entry(date).or_insert(0) += 1;
+            }
+        }
+        body_ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(left_width);
+                let selected = self.calendar_selected;
+                let weekday = weekday_name(selected.weekday()).to_uppercase();
+                ui.label(
+                    egui::RichText::new(weekday)
+                        .size(11.0)
+                        .color(palette.accent)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(selected.day().to_string())
+                        .size(36.0)
+                        .color(palette.text)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                let day_events: Vec<&crate::calendar::CalendarEvent> = all_events
+                    .iter()
+                    .filter(|e| e.date() == Some(selected))
+                    .collect();
+                if day_events.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Nessun evento oggi")
+                            .size(10.5)
+                            .color(palette.muted),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("launcher-calendar-events")
+                        .auto_shrink([false, false])
+                        .max_height(avail_h * 0.35)
+                        .show(ui, |ui| {
+                            for event in &day_events {
+                                ui.label(
+                                    egui::RichText::new(&event.title)
+                                        .size(11.0)
+                                        .color(palette.text)
+                                        .strong(),
+                                );
+                                let time = time_part(&event.start);
+                                if !time.is_empty() {
+                                    ui.label(egui::RichText::new(time).size(9.0).color(palette.muted));
+                                }
+                                if let Some(loc) = &event.location {
+                                    ui.label(egui::RichText::new(loc).size(9.0).color(palette.muted));
+                                }
+                                ui.add_space(2.0);
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Task").size(10.0).color(palette.muted));
+                let mut tasks_today = crate::tasks::tasks_for_day(&self.tasks, selected);
+                let mut to_toggle: Option<String> = None;
+                let mut to_delete: Option<String> = None;
+                for task in &tasks_today {
+                    ui.horizontal(|ui| {
+                        let mut done = task.done;
+                        if ui.checkbox(&mut done, "").changed() {
+                            to_toggle = Some(task.id.clone());
+                        }
+                        let title = if task.done {
+                            egui::RichText::new(&task.title)
+                                .size(10.0)
+                                .color(palette.muted)
+                                .strikethrough()
+                        } else {
+                            egui::RichText::new(&task.title).size(10.0).color(palette.text)
+                        };
+                        ui.label(title);
+                        if ui.small_button("×").clicked() {
+                            to_delete = Some(task.id.clone());
+                        }
+                    });
+                }
+                if let Some(id) = to_toggle {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                        t.done = !t.done;
+                        t.updated_at = crate::tasks::now_ts();
+                        let t = t.clone();
+                        let config = crate::api::ApiConfig::from_value(&self.root);
+                        if config.configured() {
+                            let _ = crate::tasks::update_task(&config, &t);
+                        }
+                        crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                    }
+                }
+                if let Some(id) = to_delete {
+                    self.tasks.retain(|t| t.id != id);
+                    let config = crate::api::ApiConfig::from_value(&self.root);
+                    if config.configured() {
+                        let _ = crate::tasks::delete_task(&config, &id);
+                    }
+                    crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                }
+            });
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.set_width(right_width);
+                ui.label(
+                    egui::RichText::new(month_name(month).to_uppercase())
+                        .size(11.0)
+                        .color(palette.accent)
+                        .strong(),
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    for name in ["L", "M", "M", "G", "V", "S", "D"] {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::new(cell, 14.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            name,
+                            egui::FontId::proportional(9.0),
+                            palette.muted,
+                        );
+                    }
+                });
+                for row in 0..rows {
+                    ui.horizontal(|ui| {
+                        for col in 0..7 {
+                            let idx = row * 7 + col;
+                            let offset = idx as i64 - leading as i64;
+                            let date = first + chrono::Duration::days(offset);
+                            let in_month =
+                                date.month() == month && date.year() == year;
+                            let is_today = date == chrono::Local::now().date_naive();
+                            let is_selected = date == self.calendar_selected;
+                            let has_event = by_day.contains_key(&date);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::Vec2::new(cell, row_height),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter();
+                            let center = egui::pos2(rect.center().x, rect.center().y - 2.0);
+                            if is_today {
+                                painter.circle_filled(
+                                    center,
+                                    cell.min(row_height) * 0.34,
+                                    palette.accent,
+                                );
+                            } else if is_selected {
+                                painter.circle_stroke(
+                                    center,
+                                    cell.min(row_height) * 0.34,
+                                    egui::Stroke::new(1.2, palette.accent),
+                                );
+                            }
+                            let text_color = if is_today {
+                                palette.on_accent
+                            } else if !in_month {
+                                palette.muted
+                            } else {
+                                palette.text
+                            };
+                            painter.text(
+                                center,
+                                egui::Align2::CENTER_CENTER,
+                                date.day().to_string(),
+                                egui::FontId::proportional(11.0),
+                                text_color,
+                            );
+                            if has_event && !is_today {
+                                painter.circle_filled(
+                                    egui::pos2(rect.center().x, rect.bottom() - 4.0),
+                                    2.0,
+                                    palette.accent,
+                                );
+                            }
+                            if response.clicked() {
+                                self.calendar_selected = date;
+                            }
+                            let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn render_tasks_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, body: Rect) {
+        self.refresh_tasks(ctx, false);
+        let palette = self.palette.clone();
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body_ui.set_clip_rect(body);
+        body_ui.label(
+            egui::RichText::new("Task manager")
+                .size(12.0)
+                .color(palette.text)
+                .strong(),
+        );
+        body_ui.add_space(4.0);
+        let mut to_toggle: Option<String> = None;
+        let mut to_delete: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("launcher-tasks")
+            .auto_shrink([false, false])
+            .max_height(body.height() * 0.5)
+            .show(&mut body_ui, |ui| {
+                if self.tasks.is_empty() {
+                    ui.label(egui::RichText::new("Nessuna task.").size(10.5).color(palette.muted));
+                } else {
+                    for task in &self.tasks {
+                        ui.horizontal(|ui| {
+                            let mut done = task.done;
+                            if ui.checkbox(&mut done, "").changed() {
+                                to_toggle = Some(task.id.clone());
+                            }
+                            let color = match task.priority {
+                                2 => palette.accent,
+                                0 => palette.muted,
+                                _ => palette.text,
+                            };
+                            let title = if task.done {
+                                egui::RichText::new(&task.title)
+                                    .size(11.0)
+                                    .color(palette.muted)
+                                    .strikethrough()
+                            } else {
+                                egui::RichText::new(&task.title).size(11.0).color(color)
+                            };
+                            ui.label(title);
+                            if let Some(due) = &task.due {
+                                ui.label(egui::RichText::new(due).size(9.0).color(palette.muted));
+                            }
+                            if ui.small_button("×").clicked() {
+                                to_delete = Some(task.id.clone());
+                            }
+                            if ui.small_button("✎").clicked() {
+                                self.editing_task = Some(task.id.clone());
+                                self.edit_task_title = task.title.clone();
+                                self.edit_task_due = task.due.clone().unwrap_or_default();
+                                self.edit_task_priority = task.priority as u8;
+                            }
+                        });
+                    }
+                }
+            });
+        if let Some(id) = self.editing_task.clone() {
+            body_ui.add_space(4.0);
+            body_ui.label(egui::RichText::new("Modifica task").size(11.0).color(palette.text).strong());
+            body_ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.edit_task_title);
+                ui.text_edit_singleline(&mut self.edit_task_due);
+            });
+            body_ui.horizontal(|ui| {
+                for (prio, label) in [(0u8, "Bassa"), (1, "Normale"), (2, "Alta")] {
+                    if ui.button(if self.edit_task_priority == prio {
+                        format!("[{}]", label)
+                    } else {
+                        label.to_owned()
+                    })
+                    .clicked()
+                    {
+                        self.edit_task_priority = prio;
+                    }
+                }
+                if ui.button("Salva").clicked() {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                        t.title = if self.edit_task_title.trim().is_empty() {
+                            t.title.clone()
+                        } else {
+                            self.edit_task_title.trim().to_owned()
+                        };
+                        t.due = if self.edit_task_due.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.edit_task_due.trim().to_owned())
+                        };
+                        t.priority = self.edit_task_priority as u8;
+                        t.updated_at = crate::tasks::now_ts();
+                        let t = t.clone();
+                        let config = crate::api::ApiConfig::from_value(&self.root);
+                        if config.configured() {
+                            let _ = crate::tasks::update_task(&config, &t);
+                        }
+                        crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                    }
+                    self.editing_task = None;
+                }
+                if ui.button("Annulla").clicked() {
+                    self.editing_task = None;
+                }
+            });
+        }
+        if let Some(id) = to_toggle {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.done = !t.done;
+                t.updated_at = crate::tasks::now_ts();
+                let t = t.clone();
+                let config = crate::api::ApiConfig::from_value(&self.root);
+                if config.configured() {
+                    let _ = crate::tasks::update_task(&config, &t);
+                }
+                crate::tasks::save_local(&self.tasks_path, &self.tasks);
+            }
+        }
+        if let Some(id) = to_delete {
+            self.tasks.retain(|t| t.id != id);
+            let config = crate::api::ApiConfig::from_value(&self.root);
+            if config.configured() {
+                let _ = crate::tasks::delete_task(&config, &id);
+            }
+            crate::tasks::save_local(&self.tasks_path, &self.tasks);
+        }
+        body_ui.add_space(6.0);
+        body_ui.horizontal(|ui| {
+            let field = ui.add_sized(
+                [ui.available_width().min(180.0), 22.0],
+                egui::TextEdit::singleline(&mut self.new_task_title).hint_text("Nuova task"),
+            );
+            let time_field = ui.add_sized(
+                [70.0, 22.0],
+                egui::TextEdit::singleline(&mut self.new_task_time).hint_text("scadenza"),
+            );
+            let enter = (field.lost_focus() || time_field.lost_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Aggiungi").clicked() || enter {
+                if !self.new_task_title.trim().is_empty() {
+                    let due = if self.new_task_time.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.new_task_time.trim().to_owned())
+                    };
+                    let task = crate::tasks::Task {
+                        id: format!("local:{}", crate::tasks::now_ts()),
+                        title: self.new_task_title.trim().to_owned(),
+                        done: false,
+                        due,
+                        priority: 1,
+                        updated_at: crate::tasks::now_ts(),
+                        deleted: false,
+                    };
+                    let config = crate::api::ApiConfig::from_value(&self.root);
+                    if config.configured() {
+                        if let Ok(created) = crate::tasks::create_task(&config, &task) {
+                            self.tasks.push(created);
+                        } else {
+                            self.tasks.push(task);
+                        }
+                    } else {
+                        self.tasks.push(task);
+                    }
+                    crate::tasks::save_local(&self.tasks_path, &self.tasks);
+                    self.new_task_title.clear();
+                    self.new_task_time.clear();
+                }
+            }
+        });
+        if let Some(notice) = &self.tasks_notice {
+            body_ui.label(egui::RichText::new(notice).size(9.0).color(palette.muted));
+        }
+        if ui.button("Apri nella dock").clicked() {
+            let path = self.config_path.with_file_name("tasks.open");
+            let _ = std::fs::write(&path, "{}");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn remember(&mut self, id: &str) {
         self.remember_id(id);
         if self.ext_view.is_none() {
@@ -3966,6 +4771,14 @@ impl LauncherApp {
         let Some(item) = self.results.get(self.selected).cloned() else {
             return;
         };
+        if item.id == "calendar" {
+            self.open_calendar(ctx);
+            return;
+        }
+        if item.id == "tasks" {
+            self.open_tasks(ctx);
+            return;
+        }
         if item.id == "news" {
             self.open_news(ctx, false);
             return;
@@ -4574,6 +5387,10 @@ impl LauncherApp {
                         }
                     }
                 });
+        } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "calendar") {
+            self.render_calendar_view(ui, ctx, body);
+        } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "tasks") {
+            self.render_tasks_view(ui, ctx, body);
         } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "sendfile") {
             // Polling degli esiti dei thread (scelta file e invio).
             if let Some(rx) = &self.send_pick_rx {
@@ -4889,6 +5706,47 @@ pub fn run(toggle: bool) -> eframe::Result {
     let _ = std::fs::remove_file(&lock_remove);
     let _ = std::fs::remove_file(&stop_remove);
     result
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "gennaio",
+        2 => "febbraio",
+        3 => "marzo",
+        4 => "aprile",
+        5 => "maggio",
+        6 => "giugno",
+        7 => "luglio",
+        8 => "agosto",
+        9 => "settembre",
+        10 => "ottobre",
+        11 => "novembre",
+        12 => "dicembre",
+        _ => "",
+    }
+}
+
+fn weekday_name(weekday: chrono::Weekday) -> &'static str {
+    match weekday {
+        chrono::Weekday::Mon => "lunedì",
+        chrono::Weekday::Tue => "martedì",
+        chrono::Weekday::Wed => "mercoledì",
+        chrono::Weekday::Thu => "giovedì",
+        chrono::Weekday::Fri => "venerdì",
+        chrono::Weekday::Sat => "sabato",
+        chrono::Weekday::Sun => "domenica",
+    }
+}
+
+fn time_part(start: &str) -> String {
+    let trimmed = start.trim();
+    if let Some(index) = trimmed.find('T') {
+        trimmed[index + 1..].trim().to_owned()
+    } else if trimmed.len() > 10 {
+        trimmed[10..].trim().to_owned()
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(test)]
