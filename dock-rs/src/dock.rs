@@ -4990,11 +4990,33 @@ impl eframe::App for Dock {
             ctx.request_repaint();
         }
 
-        // Con un browser in primo piano la dock si fa piccola: le schede del
-        // browser restano libere. Si riapre portandoci il mouse sopra. Il
-        // rilevamento è debounced (150 ms) per evitare sfarfallii; se non si
-        // riesce a leggere la finestra in primo piano, la dock resta visibile.
-        let detected = self.layout.browser_hide && crate::native::browser_active();
+        // Quando una finestra (browser o altra) copre la zona della dock, la
+        // dock si fa piccola per lasciare libere le schede e le finestre sotto.
+        // Si riapre portandoci il mouse sopra. Il rilevamento è debounced
+        // (150 ms) per evitare sfarfallii; sul desktop (nessuna finestra in
+        // primo piano) o con il mouse sulla dock resta visibile.
+        let panel = self.panel_rect(ui.max_rect());
+        let dock_rect = ctx
+            .input(|input| input.viewport().outer_rect.or(input.viewport().inner_rect));
+        let mouse_on_dock = ui.rect_contains_pointer(panel);
+        let detected = if self.layout.browser_hide {
+            match dock_rect {
+                Some(rect) => crate::native::should_hide_dock(
+                    (
+                        rect.min.x as i32,
+                        rect.min.y as i32,
+                        rect.max.x as i32,
+                        rect.max.y as i32,
+                    ),
+                    crate::native::foreground_window_rect(),
+                    mouse_on_dock,
+                    true,
+                ),
+                None => false,
+            }
+        } else {
+            false
+        };
         if detected != self.browser_candidate {
             self.browser_candidate = detected;
             self.browser_candidate_since = Instant::now();
@@ -5024,7 +5046,6 @@ impl eframe::App for Dock {
         // Mentre si richiude si guarda solo la pillola: così il puntatore che
         // resta dov'era il pannello non lo riapre a metà animazione.
         let indicator_only = self.hidden && self.listening_enabled();
-        let panel = self.panel_rect(ui.max_rect());
         let watch = if self.target_open {
             panel
         } else if self.hidden {

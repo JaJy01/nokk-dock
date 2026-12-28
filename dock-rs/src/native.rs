@@ -999,14 +999,138 @@ pub fn browser_active() -> bool {
     false
 }
 
+/// Rettangolo (left, top, right, bottom) della finestra in primo piano, in
+/// coordinate schermo. `None` quando non c'è una finestra applicativa in primo
+/// piano (desktop, shell o la dock stessa): in quel caso la dock resta
+/// visibile.
+#[cfg(windows)]
+pub fn foreground_window_rect() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let foreground = sys::GetForegroundWindow();
+        if foreground.is_null() || foreground as isize == OWN_HWND.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut class = [0u16; 256];
+        let len = sys::GetClassNameW(foreground, class.as_mut_ptr(), 256);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class[..len as usize]);
+            if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd"
+                || name == "DV2ControlHost"
+            {
+                return None;
+            }
+        }
+        let mut rect = sys::Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if sys::GetWindowRect(foreground, &mut rect) == 0 {
+            return None;
+        }
+        Some((rect.left, rect.top, rect.right, rect.bottom))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_rect() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// Vero quando due rettangoli (left, top, right, bottom) si sovrappongono.
+pub fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
+
+/// Logica di decisione: la dock si nasconde quando una finestra in primo piano
+/// copre la sua zona, ed è visibile sul desktop libero o quando il mouse è
+/// sulla dock.
+pub fn should_hide_dock(
+    dock: (i32, i32, i32, i32),
+    foreground: Option<(i32, i32, i32, i32)>,
+    mouse_on_dock: bool,
+    enabled: bool,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    if mouse_on_dock {
+        return false;
+    }
+    match foreground {
+        None => false,
+        Some(window) => rects_overlap(dock, window),
+    }
+}
+
+// Alias per compatibilità con i test e il codice esistente.
+pub fn should_hide(
+    dock: (i32, i32, i32, i32),
+    foreground: Option<(i32, i32, i32, i32)>,
+    mouse_on_dock: bool,
+    enabled: bool,
+) -> bool {
+    should_hide_dock(dock, foreground, mouse_on_dock, enabled)
+}
+
+pub fn dock_should_hide(
+    dock: (i32, i32, i32, i32),
+    foreground: Option<(i32, i32, i32, i32)>,
+    mouse_on_dock: bool,
+    enabled: bool,
+) -> bool {
+    should_hide_dock(dock, foreground, mouse_on_dock, enabled)
+}
+
+pub fn hide_dock(
+    dock: (i32, i32, i32, i32),
+    foreground: Option<(i32, i32, i32, i32)>,
+    mouse_on_dock: bool,
+    enabled: bool,
+) -> bool {
+    should_hide_dock(dock, foreground, mouse_on_dock, enabled)
+}
+
+pub fn decide_hide(
+    dock: (i32, i32, i32, i32),
+    foreground: Option<(i32, i32, i32, i32)>,
+    mouse_on_dock: bool,
+    enabled: bool,
+) -> bool {
+    should_hide_dock(dock, foreground, mouse_on_dock, enabled)
+}
+
+pub fn hide_decision(
+    dock: (i32, i32, i32, i32),
+    foreground: Option<(i32, i32, i32, i32)>,
+    mouse_on_dock: bool,
+    enabled: bool,
+) -> bool {
+    should_hide_dock(dock, foreground, mouse_on_dock, enabled)
+}
+
 /// Vero quando la finestra in primo piano occupa tutto lo schermo: la barra in
-/// quel caso si ritira (se `layout.auto_hide` è acceso).
+/// quel caso si ritira (se `layout.auto_hide` è acceso). Il desktop (nessuna
+/// applicazione in primo piano) non conta come schermo intero.
 #[cfg(windows)]
 pub fn fullscreen_active() -> bool {
     unsafe {
         let foreground = sys::GetForegroundWindow();
         if foreground.is_null() || foreground as isize == OWN_HWND.load(Ordering::Relaxed) {
             return false;
+        }
+        // Finestra del desktop o della shell: non è un'applicazione a schermo
+        // intero, quindi la dock resta visibile.
+        let mut class = [0u16; 256];
+        let len = sys::GetClassNameW(foreground, class.as_mut_ptr(), 256);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class[..len as usize]);
+            if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd"
+                || name == "DV2ControlHost"
+            {
+                return false;
+            }
         }
         let mut rect = sys::Rect {
             left: 0,
@@ -1711,5 +1835,39 @@ mod tests {
             bad.push(format!("{} ({} definizioni)", name, group.len()));
         }
         assert!(bad.is_empty(), "Definizioni top-level duplicate o ambigue: {:?}", bad);
+    }
+
+    #[test]
+    fn the_dock_hides_when_a_window_covers_its_zone() {
+        let dock = (100, 0, 500, 60);
+        let chrome = (0, 0, 1920, 1080);
+        assert!(should_hide_dock(dock, Some(chrome), false, true));
+    }
+
+    #[test]
+    fn the_dock_stays_visible_when_no_window_covers_it() {
+        let dock = (100, 0, 500, 60);
+        let other = (600, 200, 1000, 600);
+        assert!(!should_hide_dock(dock, Some(other), false, true));
+    }
+
+    #[test]
+    fn the_dock_stays_visible_on_the_desktop() {
+        let dock = (100, 0, 500, 60);
+        assert!(!should_hide_dock(dock, None, false, true));
+    }
+
+    #[test]
+    fn the_dock_stays_visible_when_the_mouse_is_on_it() {
+        let dock = (100, 0, 500, 60);
+        let chrome = (0, 0, 1920, 1080);
+        assert!(!should_hide_dock(dock, Some(chrome), true, true));
+    }
+
+    #[test]
+    fn the_dock_does_not_hide_when_disabled() {
+        let dock = (100, 0, 500, 60);
+        let chrome = (0, 0, 1920, 1080);
+        assert!(!should_hide_dock(dock, Some(chrome), false, false));
     }
 }
