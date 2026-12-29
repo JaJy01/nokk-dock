@@ -82,6 +82,14 @@ pub struct VoiceConfig {
     pub mic: String,
     /// Sensibilità della wake word, 1..10 (5 = normale).
     pub sensitivity: u8,
+    /// Motore del parlato: "default" (servizio Python) o "tinyasr".
+    pub speech_engine: String,
+    /// Motore della wake word: "default" o "phonlet".
+    pub wake_engine: String,
+    /// Percorso del modello Phonlet Wake (file .pwake).
+    pub phonlet_model_path: String,
+    /// Percorso del file keywords.json per Phonlet Wake.
+    pub phonlet_keywords_path: String,
 }
 
 impl Default for VoiceConfig {
@@ -91,6 +99,10 @@ impl Default for VoiceConfig {
             language: DEFAULT_LANGUAGE.to_owned(),
             mic: String::new(),
             sensitivity: DEFAULT_SENSITIVITY,
+            speech_engine: "default".to_owned(),
+            wake_engine: "default".to_owned(),
+            phonlet_model_path: String::new(),
+            phonlet_keywords_path: String::new(),
         }
     }
 }
@@ -117,11 +129,39 @@ impl VoiceConfig {
             .and_then(Value::as_f64)
             .map(|value| value.round().clamp(MIN_SENSITIVITY as f64, MAX_SENSITIVITY as f64) as u8)
             .unwrap_or(DEFAULT_SENSITIVITY);
+        let speech_engine = match voice.and_then(|value| value.get("speech_engine")).and_then(Value::as_str) {
+            Some(value) => {
+                let value = value.trim().to_lowercase();
+                if value == "tinyasr" { "tinyasr".to_owned() } else { "default".to_owned() }
+            }
+            None => "default".to_owned(),
+        };
+        let wake_engine = match voice.and_then(|value| value.get("wake_engine")).and_then(Value::as_str) {
+            Some(value) => {
+                let value = value.trim().to_lowercase();
+                if value == "phonlet" { "phonlet".to_owned() } else { "default".to_owned() }
+            }
+            None => "default".to_owned(),
+        };
+        let phonlet_model_path = voice
+            .and_then(|value| value.get("phonlet_model_path"))
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default();
+        let phonlet_keywords_path = voice
+            .and_then(|value| value.get("phonlet_keywords_path"))
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default();
         Self {
             stt_url,
             language,
             mic,
             sensitivity,
+            speech_engine,
+            wake_engine,
+            phonlet_model_path,
+            phonlet_keywords_path,
         }
     }
 }
@@ -733,6 +773,15 @@ pub fn transcribe_with_mode(
     wav: &[u8],
     accurate: bool,
 ) -> Result<String, String> {
+    if voice.speech_engine == "tinyasr" {
+        let dir = crate::speech::tinyasr_dir();
+        if crate::speech::tinyasr_ready(&dir) {
+            match crate::speech::transcribe_with_tinyasr(wav, &dir) {
+                Ok(text) => return Ok(text),
+                Err(_) => {}
+            }
+        }
+    }
     if !voice.stt_url.is_empty() {
         match transcribe_local(&voice.stt_url, &voice.language, wav, accurate) {
             Ok(text) => return Ok(text),
@@ -1085,6 +1134,22 @@ pub fn spawn_wake_listener() {
                     continue;
                 }
             };
+            // Se è scelto Phonlet Wake, lo si usa come rilevatore della parola;
+            // se non trova nulla si passa oltre senza trascrivere.
+            if voice.wake_engine == "phonlet"
+                && crate::phonlet::phonlet_ready(&voice.phonlet_model_path, &voice.phonlet_keywords_path)
+            {
+                match crate::phonlet::phonlet_detects(
+                    &voice.phonlet_model_path,
+                    &voice.phonlet_keywords_path,
+                    voice.sensitivity,
+                    &wav,
+                ) {
+                    Ok(false) => continue,
+                    Err(_) => {}
+                    Ok(true) => {}
+                }
+            }
             // Prima lettura veloce, solo per trovare la parola di attivazione.
             match transcribe_with_mode(&api, &voice, &wav, false) {
                 Ok(text) => {

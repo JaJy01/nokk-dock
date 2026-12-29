@@ -81,7 +81,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -506,16 +506,19 @@ dependencies = [
 
 [[package]]
 name = "dock-rs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "chrono",
  "eframe",
+ "flate2",
  "image",
+ "libloading 0.8.9",
  "raw-window-handle",
  "serde",
  "serde_json",
  "sysinfo",
+ "tinyasr",
  "tray-icon",
  "ureq",
 ]
@@ -2780,6 +2783,12 @@ dependencies = [
  "weezl",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
 
 [[package]]
 name = "tokio"

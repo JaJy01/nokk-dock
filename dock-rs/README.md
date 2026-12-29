@@ -7,7 +7,7 @@ leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
 
-**Versione corrente:** 0.4.0 — gestore di task a bacheche di gruppo (scheda Task, launcher, calendario)
+**Versione corrente:** 0.5.0 — opzioni vocali: TinyASR on-device (Rust) e Phonlet Wake (C API, link dinamico)
 su Windows: la dock si nasconde quando una finestra copre la sua zona e resta
 visibile sul desktop e quando il mouse è sulla dock.
 
@@ -101,6 +101,42 @@ L'audio resta sul PC. Nessun audio viene salvato. Prima di «hey nokk» non
 viene registrato nulla: il microfono ascolta solo in memoria per riconoscere
 la frase di attivazione. Anche la domanda successiva viene trascritta in
 memoria e arriva a NOKK solo come testo.
+
+### Motori vocali opzionali (0.5.0)
+
+Entrambi restano disattivati di base: chi non cambia le impostazioni non
+si accorge di nulla. Le scelte si fanno in Impostazioni → Voce.
+
+- **TinyASR (Rust)** — motore di trascrizione on-device (GPL-3.0-or-later).
+  Impostazioni → «Motore del parlato»: «Predefinito (servizio Python)» o
+  «TinyASR (Rust)». Con TinyASR scelto, il parlato si trascrive dentro il
+  dock e al servizio Python si chiede solo la wake word (o niente); la
+  trascrizione arriva a NOKK come testo, esattamente come oggi, senza audio
+  salvato o inviato. Per scaricare il modello si preme «Scarica modello
+  (~35 MB)»: nessun download automatico. I file finiscono accanto agli altri
+  dati del dock, in `<config>/tinyasr/`: `en-es-it-pt.tzf` e
+  `silero_vad.onnx` (il pacchetto `en-es-it-pt` copre anche l'italiano).
+  Sorgente: https://huggingface.co/TelegramMessenger/TinyASR e
+  https://github.com/dkaraush/tinyasr. Se il modello manca o è rotto, il dock
+  usa il predefinito e lo dice in una riga.
+  **Licenza:** TinyASR è GPL-3.0. Attivandolo valgono i termini GPL-3.0:
+  https://github.com/dkaraush/tinyasr
+
+- **Phonlet Wake** — rilevamento della wake word per qualsiasi frase
+  (PolyForm Noncommercial, uso personale gratuito).
+  Impostazioni → «Motore della wake word»: «Predefinito» o «Phonlet Wake».
+  Con Phonlet Wake scelto si scelgono il file `keywords.json` (generato una
+  volta su https://phonletai.com/generator) e il modello (file `.pwake`), e
+  si regola la sensibilità con lo slider. Se i file mancano, resta il
+  predefinito con una riga di spiegazione. Niente account e niente chiavi.
+  Su Windows serve `kws_engine.dll` sul percorso di ricerca (stessa cartella
+  del modello o del dock): il collegamento è dinamico a runtime, la build non
+  dipende da file nativi. Sorgente: https://github.com/phonlet-ai/wake
+
+**Come tornare indietro:** rimetti «Predefinito (servizio Python)» e
+«Predefinito» nelle due tendine, oppure cancella le chiavi `speech_engine`,
+`wake_engine`, `phonlet_model_path` e `phonlet_keywords_path` da `dock.json`.
+Il modello TinyASR si può cancellare dalla cartella `tinyasr/`.
 
 ## Calendario: rotte NOKK usate
 

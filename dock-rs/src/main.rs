@@ -30,8 +30,10 @@ mod launcher;
 mod native;
 mod news;
 mod received;
+mod phonlet;
 mod power;
 mod small;
+mod speech;
 mod tasks;
 mod voice;
 

@@ -746,6 +746,9 @@ pub struct Dock {
     browser_candidate_since: Instant,
     /// Prova dal vivo in corso o appena finita (wake word / livello).
     voice_test: Option<Arc<Mutex<VoiceTest>>>,
+    /// Download del modello TinyASR in corso.
+    tinyasr_download_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    tinyasr_download_progress: Option<Arc<Mutex<(u64, u64)>>>,
     /// In attesa dei tasti per la scorciatoia del launcher.
     hotkey_capture: bool,
     /// Estensioni lette nella scheda Impostazioni.
@@ -941,6 +944,8 @@ impl Dock {
             mics: Vec::new(),
             mics_loaded: false,
             voice_test: None,
+            tinyasr_download_rx: None,
+            tinyasr_download_progress: None,
             assistant_state: crate::assistant::AssistantState::Idle,
             assistant_pulse: 0.0,
             assistant_pulse_velocity: 0.0,
@@ -2561,6 +2566,43 @@ impl Dock {
         self.notice = Some(format!("Cartelle per i file: {count}"));
     }
 
+    fn start_tinyasr_download(&mut self) {
+        let progress = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+        let progress_clone = progress.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::speech::download_tinyasr(&crate::speech::tinyasr_dir(), &|done, total| {
+                if let Ok(mut guard) = progress_clone.lock() {
+                    *guard = (done, total);
+                }
+            });
+            let _ = tx.send(result);
+        });
+        self.tinyasr_download_rx = Some(rx);
+        self.tinyasr_download_progress = Some(progress);
+    }
+
+    fn poll_tinyasr_download(&mut self) {
+        let finished = if let Some(rx) = &self.tinyasr_download_rx {
+            match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(_) => Some(Err("Download interrotto.".to_owned())),
+            }
+        } else {
+            None
+        };
+        if let Some(result) = finished {
+            self.tinyasr_download_rx = None;
+            self.tinyasr_download_progress = None;
+            match result {
+                Ok(()) => self.notice = Some("Modello TinyASR scaricato.".to_owned()),
+                Err(message) => self.notice = Some(message),
+            }
+            crate::voice::notify_settings_changed();
+        }
+    }
+
     /// Vero se una prova dal vivo sta usando il microfono.
     fn voice_test_running(&self) -> bool {
         self.voice_test
@@ -3924,6 +3966,121 @@ impl Dock {
                 ui.label(RichText::new("Voce").size(10.5).color(palette.muted));
                 let voice_cfg = crate::voice::VoiceConfig::from_value(&self.root);
                 let test_running = self.voice_test_running();
+                self.poll_tinyasr_download();
+
+                // Motore del parlato (opzionale): TinyASR on-device, predefinito
+                // resta il servizio Python.
+                ui.label(RichText::new("Motore del parlato").size(10.0).color(palette.muted));
+                let mut speech_choice = voice_cfg.speech_engine.clone();
+                egui::ComboBox::from_id_salt("motore-parlato")
+                    .selected_text(if speech_choice == "tinyasr" {
+                        "TinyASR (Rust)"
+                    } else {
+                        "Predefinito (servizio Python)"
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut speech_choice, "default".to_owned(), "Predefinito (servizio Python)").clicked() {}
+                        if ui.selectable_value(&mut speech_choice, "tinyasr".to_owned(), "TinyASR (Rust)").clicked() {}
+                    });
+                if speech_choice != voice_cfg.speech_engine {
+                    section(&mut self.root, "voice")["speech_engine"] = Value::String(speech_choice.clone());
+                    self.save();
+                    crate::voice::notify_settings_changed();
+                }
+                ui.label(
+                    RichText::new("TinyASR è GPL-3.0: attivandolo valgono i termini del progetto (https://github.com/dkaraush/tinyasr).")
+                        .size(8.5)
+                        .color(palette.muted),
+                );
+                if speech_choice == "tinyasr" {
+                    let dir = crate::speech::tinyasr_dir();
+                    let ready = crate::speech::tinyasr_ready(&dir);
+                    let status_text = if ready {
+                        "Modello TinyASR scaricato e pronto."
+                    } else {
+                        "Modello TinyASR non scaricato: uso il predefinito."
+                    };
+                    ui.label(RichText::new(status_text).size(9.0).color(palette.muted));
+                    if let Some(progress) = &self.tinyasr_download_progress {
+                        if let Ok(guard) = progress.lock() {
+                            let (done, total) = *guard;
+                            if total > 0 {
+                                ui.label(RichText::new(format!("Download: {} / {} MB", done / 1_000_000, total / 1_000_000)).size(9.0).color(palette.muted));
+                            } else if done > 0 {
+                                ui.label(RichText::new(format!("Download: {} MB", done / 1_000_000)).size(9.0).color(palette.muted));
+                            }
+                        }
+                    }
+                    if self.tinyasr_download_rx.is_none() {
+                        if chip(ui, "Scarica modello (~35 MB)", false, &palette) {
+                            self.start_tinyasr_download();
+                        }
+                    } else {
+                        ui.label(RichText::new("Download in corso…").size(9.0).color(palette.muted));
+                    }
+                    if !ready && self.tinyasr_download_rx.is_none() {
+                        ui.label(RichText::new("Modello mancante o non valido: uso il predefinito.").size(9.0).color(palette.muted));
+                    }
+                }
+
+                // Motore della wake word (opzionale): Phonlet Wake.
+                ui.label(RichText::new("Motore della wake word").size(10.0).color(palette.muted));
+                let mut wake_choice = voice_cfg.wake_engine.clone();
+                egui::ComboBox::from_id_salt("motore-wake")
+                    .selected_text(if wake_choice == "phonlet" {
+                        "Phonlet Wake"
+                    } else {
+                        "Predefinito"
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut wake_choice, "default".to_owned(), "Predefinito").clicked() {}
+                        if ui.selectable_value(&mut wake_choice, "phonlet".to_owned(), "Phonlet Wake").clicked() {}
+                    });
+                if wake_choice != voice_cfg.wake_engine {
+                    section(&mut self.root, "voice")["wake_engine"] = Value::String(wake_choice.clone());
+                    self.save();
+                    crate::voice::notify_settings_changed();
+                }
+                if wake_choice == "phonlet" {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Modello Phonlet").size(9.0).color(palette.muted));
+                        if chip(ui, "Scegli file", false, &palette) {
+                            if let Some(path) = crate::native::pick_file() {
+                                section(&mut self.root, "voice")["phonlet_model_path"] = Value::String(path);
+                                self.save();
+                            }
+                        }
+                    });
+                    let model_path = voice_cfg.phonlet_model_path.clone();
+                    if !model_path.is_empty() {
+                        ui.label(RichText::new(crate::phonlet::file_name(&model_path)).size(9.0).color(palette.muted));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("keywords.json").size(9.0).color(palette.muted));
+                        if chip(ui, "Scegli file", false, &palette) {
+                            if let Some(path) = crate::native::pick_file() {
+                                section(&mut self.root, "voice")["phonlet_keywords_path"] = Value::String(path);
+                                self.save();
+                            }
+                        }
+                    });
+                    let keywords_path = voice_cfg.phonlet_keywords_path.clone();
+                    if !keywords_path.is_empty() {
+                        ui.label(RichText::new(crate::phonlet::file_name(&keywords_path)).size(9.0).color(palette.muted));
+                    }
+                    let ready = crate::phonlet::phonlet_ready(&model_path, &keywords_path);
+                    if !ready {
+                        ui.label(RichText::new("File mancanti o non validi: uso il predefinito.").size(9.0).color(palette.muted));
+                    } else {
+                        ui.label(RichText::new("Phonlet Wake pronto.").size(9.0).color(palette.muted));
+                    }
+                    ui.label(
+                        RichText::new("Su Windows serve kws_engine.dll sul percorso di ricerca (stessa cartella del modello o del dock).")
+                            .size(8.5)
+                            .color(palette.muted),
+                    );
+                }
+
                 ui.label(
                     RichText::new(format!(
                         "Frase di attivazione: «{}» (riconosce anche il suono «nock»).",
