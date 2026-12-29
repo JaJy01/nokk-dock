@@ -3336,6 +3336,10 @@ struct LauncherApp {
     tasks_rx: Option<Receiver<Result<Vec<crate::tasks::Task>, String>>>,
     tasks_last_sync: Option<Instant>,
     tasks_notice: Option<String>,
+    board_cards: Vec<crate::boards::BoardCard>,
+    board_cards_rx: Option<Receiver<Result<Vec<crate::boards::BoardCard>, String>>>,
+    board_cards_last: Option<Instant>,
+    board_cards_notice: Option<String>,
     new_task_title: String,
     new_task_time: String,
     editing_task: Option<String>,
@@ -3490,6 +3494,10 @@ impl LauncherApp {
             tasks_rx: None,
             tasks_last_sync: None,
             tasks_notice: None,
+            board_cards: Vec::new(),
+            board_cards_rx: None,
+            board_cards_last: None,
+            board_cards_notice: None,
             new_task_title: String::new(),
             new_task_time: String::new(),
             editing_task: None,
@@ -4072,6 +4080,58 @@ impl LauncherApp {
         ctx.request_repaint();
     }
 
+    fn refresh_board_cards(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = None;
+        let mut drop = false;
+        if let Some(rx) = &self.board_cards_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.board_cards_rx = None;
+        }
+        if let Some(result) = got {
+            self.board_cards_rx = None;
+            match result {
+                Ok(cards) => {
+                    self.board_cards = cards;
+                    self.board_cards_notice = None;
+                }
+                Err(error) => {
+                    self.board_cards_notice = Some(format!("{error} Bacheche non collegate."));
+                }
+            }
+            self.board_cards_last = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        if self.board_cards_rx.is_some() {
+            return;
+        }
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        if !crate::boards::board_configured(&config) {
+            self.board_cards_notice = Some("Bacheche non collegate.".to_owned());
+            return;
+        }
+        if !force
+            && self
+                .board_cards_last
+                .map(|at| at.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.board_cards_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::boards::fetch_cards(&config));
+        });
+        ctx.request_repaint();
+    }
+
     fn open_calendar(&mut self, ctx: &egui::Context) {
         let already = self
             .ext_view
@@ -4122,6 +4182,7 @@ impl LauncherApp {
         }
         self.tasks = crate::tasks::load_local(&self.tasks_path);
         self.refresh_tasks(ctx, false);
+        self.refresh_board_cards(ctx, false);
         self.notice = None;
         self.notice_warn = false;
         ctx.request_repaint();
@@ -4387,6 +4448,7 @@ impl LauncherApp {
 
     fn render_tasks_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, body: Rect) {
         self.refresh_tasks(ctx, false);
+        self.refresh_board_cards(ctx, false);
         let palette = self.palette.clone();
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -4447,6 +4509,40 @@ impl LauncherApp {
                     }
                 }
             });
+        body_ui.add_space(6.0);
+        body_ui.label(egui::RichText::new("Bacheche").size(11.0).color(palette.text).strong());
+        if let Some(notice) = &self.board_cards_notice {
+            body_ui.label(egui::RichText::new(notice).size(9.0).color(palette.muted));
+        }
+        let mut board_toggle: Option<String> = None;
+        let groups = crate::boards::group_cards_by_list(&self.board_cards);
+        for (list_name, cards) in groups {
+            body_ui.label(egui::RichText::new(list_name).size(10.0).color(palette.muted).strong());
+            for card in &cards {
+                if card.done {
+                    continue;
+                }
+                body_ui.horizontal(|ui| {
+                    let mut done = card.done;
+                    if ui.checkbox(&mut done, "").changed() {
+                        board_toggle = Some(card.id.clone());
+                    }
+                    ui.label(egui::RichText::new(&card.title).size(11.0).color(palette.text));
+                    if let Some(due) = &card.due {
+                        ui.label(egui::RichText::new(due).size(9.0).color(palette.muted));
+                    }
+                });
+            }
+        }
+        if let Some(id) = board_toggle {
+            if let Some(card) = self.board_cards.iter_mut().find(|c| c.id == id) {
+                card.done = true;
+            }
+            let config = crate::api::ApiConfig::from_value(&self.root);
+            std::thread::spawn(move || {
+                let _ = crate::boards::close_card(&config, &id);
+            });
+        }
         if let Some(id) = self.editing_task.clone() {
             body_ui.add_space(4.0);
             body_ui.label(egui::RichText::new("Modifica task").size(11.0).color(palette.text).strong());

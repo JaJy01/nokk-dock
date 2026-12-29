@@ -7,7 +7,7 @@ leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
 
-**Versione corrente:** 0.3.2 — corretto il nascondimento automatico della dock
+**Versione corrente:** 0.4.0 — gestore di task a bacheche di gruppo (scheda Task, launcher, calendario)
 su Windows: la dock si nasconde quando una finestra copre la sua zona e resta
 visibile sul desktop e quando il mouse è sulla dock.
 
@@ -874,3 +874,24 @@ ordine degli strumenti di scatto per la sessione grafica. Girano contro un serve
 Barra e finestra si verificano guardandole: `cargo run --release` con un
 `dock.json` valido, e le due schermate in cima sono prese così (Xvfb, OpenGL
 software).
+
+## Bacheche di gruppo (v0.4.0)
+
+La dock legge le card della bacheca scelta dal server NOKK (repo `ai`).
+
+Campi nuovi in `dock.json`, sezione `nokk`:
+- `board_id`: identificativo della bacheca.
+- `board_token`: gettone di accesso (header `X-Board-Token`).
+
+Rotte usate:
+- `GET /api/v1/boards` (con `X-API-Key`) — elenco bacheche per «Prova connessione».
+- `GET /api/v1/boards/{id}` (con `X-Board-Token`) — dettaglio bacheca.
+- `GET /api/v1/boards/{id}/cards?member=&label=&due=&q=` — card della bacheca.
+- `GET /api/v1/boards/{id}/my-cards?member=<nome>&view=todo|today|overdue` — le mie card.
+- `GET /api/v1/boards/{id}/activity` — attività recente.
+- `PATCH /api/v1/cards/{id}` con `{ "done": true }` — chiude una card.
+- `POST /api/v1/cards/{id}/move` con `{ "list_id": ... }` — sposta una card.
+
+Le scadenze delle card compaiono nel calendario con il prefisso `[board_id]`.
+Se la bacheca non è configurata o il server non risponde, la dock continua a
+lavorare in locale e mostra «Bacheche non collegate».

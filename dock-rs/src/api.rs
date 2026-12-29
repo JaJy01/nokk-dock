@@ -46,6 +46,10 @@ pub struct ApiConfig {
     pub api_key: String,
     pub mode: String,
     pub timeout: Duration,
+    /// Identificativo della bacheca di gruppo scelta (nokk.board_id).
+    pub board_id: String,
+    /// Gettone di accesso alla bacheca di gruppo (nokk.board_token).
+    pub board_token: String,
 }
 
 impl Default for ApiConfig {
@@ -55,6 +59,8 @@ impl Default for ApiConfig {
             api_key: String::new(),
             mode: String::new(),
             timeout: Duration::from_secs(240),
+            board_id: String::new(),
+            board_token: String::new(),
         }
     }
 }
@@ -80,6 +86,12 @@ impl ApiConfig {
         }
         if let Some(value) = nokk.get("timeout").and_then(Value::as_u64) {
             config.timeout = Duration::from_secs(value.clamp(30, 900));
+        }
+        if let Some(value) = nokk.get("board_id").and_then(Value::as_str) {
+            config.board_id = value.trim().to_owned();
+        }
+        if let Some(value) = nokk.get("board_token").and_then(Value::as_str) {
+            config.board_token = value.trim().to_owned();
         }
         config
     }

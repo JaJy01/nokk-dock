@@ -15,6 +15,7 @@
 mod api;
 mod assistant;
 mod ask;
+mod boards;
 mod calendar;
 mod capture;
 mod ics;

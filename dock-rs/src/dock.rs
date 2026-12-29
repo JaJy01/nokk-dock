@@ -680,6 +680,17 @@ pub struct Dock {
     tasks_last_sync: Option<Instant>,
     /// Ultimo errore di sincronizzazione delle task (mostrato nella scheda).
     tasks_notice: Option<String>,
+    /// Card della bacheca di gruppo scelta.
+    board_cards: Vec<crate::boards::BoardCard>,
+    board_cards_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::boards::BoardCard>, String>>>,
+    board_cards_last: Option<Instant>,
+    board_cards_notice: Option<String>,
+    /// Prova di connessione bacheca.
+    board_test_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::boards::BoardSummary>, String>>>,
+    board_test_msg: Option<String>,
+    /// Campi di input per la bacheca.
+    board_id_input: String,
+    board_token_input: String,
     /// Pomodoro.
     pomodoro_task: Option<String>,
     pomodoro_phase: PomodoroPhase,
@@ -884,6 +895,14 @@ impl Dock {
             tasks_rx: None,
             tasks_last_sync: None,
             tasks_notice: None,
+            board_cards: Vec::new(),
+            board_cards_rx: None,
+            board_cards_last: None,
+            board_cards_notice: None,
+            board_test_rx: None,
+            board_test_msg: None,
+            board_id_input: root.get("nokk").and_then(|n| n.get("board_id")).and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+            board_token_input: root.get("nokk").and_then(|n| n.get("board_token")).and_then(Value::as_str).unwrap_or("").trim().to_owned(),
             pomodoro_task: None,
             pomodoro_phase: PomodoroPhase::Work,
             pomodoro_deadline: None,
@@ -2205,6 +2224,12 @@ impl Dock {
             .to_owned();
         self.local_events = crate::calendar::load_local_events(&self.local_events_path);
         self.tasks = crate::tasks::load_local(&self.tasks_path);
+        self.board_cards.clear();
+        self.board_cards_rx = None;
+        self.board_cards_last = None;
+        self.board_cards_notice = None;
+        self.board_id_input = self.root.get("nokk").and_then(|n| n.get("board_id")).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        self.board_token_input = self.root.get("nokk").and_then(|n| n.get("board_token")).and_then(Value::as_str).unwrap_or("").trim().to_owned();
         self.pomodoro_work_min = self
             .root
             .get("pomodoro")
@@ -2883,6 +2908,9 @@ impl Dock {
         let mut all = self.calendar_events.clone();
         all.extend(self.local_events.clone());
         all.extend(self.ics_events.clone());
+        let label = self.board_id_input.clone();
+        let board_events = crate::boards::board_cards_to_events(&self.board_cards, &label);
+        all.extend(board_events);
         all
     }
 
@@ -3468,7 +3496,61 @@ impl Dock {
         }
     }
 
-    fn page_tasks(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn refresh_board_cards(&mut self, ctx: &egui::Context, force: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = None;
+        let mut drop = false;
+        if let Some(rx) = &self.board_cards_rx {
+            match rx.try_recv() {
+                Ok(result) => got = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => drop = true,
+            }
+        }
+        if drop {
+            self.board_cards_rx = None;
+        }
+        if let Some(result) = got {
+            self.board_cards_rx = None;
+            match result {
+                Ok(cards) => {
+                    self.board_cards = cards;
+                    self.board_cards_notice = None;
+                }
+                Err(error) => {
+                    self.board_cards_notice = Some(format!("{error} Bacheche non collegate."));
+                }
+            }
+            self.board_cards_last = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        if self.board_cards_rx.is_some() {
+            return;
+        }
+        let config = crate::api::ApiConfig::from_value(&self.root);
+        if !crate::boards::board_configured(&config) {
+            self.board_cards_notice = Some("Bacheche non collegate.".to_owned());
+            return;
+        }
+        if !force
+            && self
+                .board_cards_last
+                .map(|at| at.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.board_cards_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::boards::fetch_cards(&config);
+            let _ = tx.send(result);
+        });
+        ctx.request_repaint();
+    }
+
+    fn page_tasks(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.refresh_board_cards(ctx, false);
         let palette = self.palette.clone();
         ui.label(RichText::new("Task manager").size(14.0).color(palette.text).strong());
         ui.add_space(6.0);
@@ -3637,6 +3719,62 @@ impl Dock {
         if let Some(notice) = &self.tasks_notice {
             ui.label(RichText::new(notice).size(9.0).color(palette.muted));
         }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Bacheche").size(12.0).color(palette.text).strong());
+        if let Some(notice) = &self.board_cards_notice {
+            ui.label(RichText::new(notice).size(9.0).color(palette.muted));
+        }
+        if self.board_cards.is_empty() && self.board_cards_notice.is_none() {
+            ui.label(RichText::new("Nessuna card.").size(10.5).color(palette.muted));
+        }
+        let mut to_toggle: Option<String> = None;
+        let groups = crate::boards::group_cards_by_list(&self.board_cards);
+        for (list_name, cards) in groups {
+            ui.label(RichText::new(list_name).size(10.5).color(palette.muted).strong());
+            for card in &cards {
+                ui.horizontal(|ui| {
+                    let mut done = card.done;
+                    if ui.checkbox(&mut done, "").changed() {
+                        to_toggle = Some(card.id.clone());
+                    }
+                    let title = if card.done {
+                        RichText::new(&card.title).size(11.0).color(palette.muted).strikethrough()
+                    } else {
+                        RichText::new(&card.title).size(11.0).color(palette.text)
+                    };
+                    ui.label(title);
+                    if let Some(label) = &card.label {
+                        ui.label(RichText::new(label).size(9.0).color(palette.muted));
+                    }
+                    if let Some(due) = &card.due {
+                        ui.label(RichText::new(due).size(9.0).color(palette.muted));
+                    }
+                    if let Some(assignee) = &card.assignee {
+                        ui.label(RichText::new(assignee).size(9.0).color(palette.muted));
+                    }
+                    if !card.checklist.is_empty() {
+                        let done = card.checklist.iter().filter(|i| i.done).count();
+                        ui.label(RichText::new(format!("{}/{}", done, card.checklist.len())).size(9.0).color(palette.muted));
+                    }
+                    if ui.small_button("…").clicked() {
+                        self.board_cards_notice = Some(card.description.clone());
+                    }
+                });
+            }
+        }
+        if let Some(id) = to_toggle {
+            if let Some(card) = self.board_cards.iter_mut().find(|c| c.id == id) {
+                card.done = !card.done;
+                let done = card.done;
+                let id = card.id.clone();
+                if done {
+                    let config = crate::api::ApiConfig::from_value(&self.root);
+                    std::thread::spawn(move || {
+                        let _ = crate::boards::close_card(&config, &id);
+                    });
+                }
+            }
+        }
     }
 
     fn save_event_form(&mut self, _ctx: &egui::Context) {
@@ -3708,6 +3846,32 @@ impl Dock {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.fallback_test_msg = Some("Prova interrotta.".to_owned());
                     self.fallback_test_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.board_test_rx {
+            match rx.try_recv() {
+                Ok(Ok(boards)) => {
+                    if boards.is_empty() {
+                        self.board_test_msg = Some("Connessione riuscita: nessuna bacheca elencata.".to_owned());
+                    } else {
+                        let names: Vec<String> = boards.iter().map(|b| {
+                            if b.name.is_empty() { b.id.clone() } else { format!("{} ({})", b.name, b.id) }
+                        }).collect();
+                        self.board_test_msg = Some(format!("Connessione riuscita: {}", names.join(", ")));
+                    }
+                    self.board_test_rx = None;
+                }
+                Ok(Err(error)) => {
+                    self.board_test_msg = Some(format!("Prova non riuscita: {error}"));
+                    self.board_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.board_test_msg = Some("Prova interrotta.".to_owned());
+                    self.board_test_rx = None;
                 }
             }
         }
@@ -4486,6 +4650,59 @@ impl Dock {
                 if self.ics_rx.is_some() {
                     ui.label(RichText::new("Scarico il calendario ICS…").size(9.0).color(palette.muted));
                 }
+
+                ui.label(RichText::new("Bacheche di gruppo").size(10.5).color(palette.muted));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Bacheca (board_id)").size(9.5).color(palette.muted));
+                    let field = ui.add_sized(
+                        [220.0, 22.0],
+                        egui::TextEdit::singleline(&mut self.board_id_input),
+                    );
+                    let _ = field;
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Gettone (board_token)").size(9.5).color(palette.muted));
+                    let field = ui.add_sized(
+                        [220.0, 22.0],
+                        egui::TextEdit::singleline(&mut self.board_token_input),
+                    );
+                    let _ = field;
+                });
+                ui.horizontal(|ui| {
+                    if chip(ui, "Salva", false, &palette) {
+                        section(&mut self.root, "nokk")["board_id"] =
+                            serde_json::json!(self.board_id_input.trim());
+                        section(&mut self.root, "nokk")["board_token"] =
+                            serde_json::json!(self.board_token_input.trim());
+                        self.save();
+                        self.board_cards.clear();
+                        self.board_cards_last = None;
+                        self.board_cards_notice = None;
+                    }
+                    let testing = self.board_test_rx.is_some();
+                    if chip(ui, "Prova connessione", false, &palette) && !testing {
+                        // Salva prima i campi, così la prova usa i valori nuovi.
+                        section(&mut self.root, "nokk")["board_id"] =
+                            serde_json::json!(self.board_id_input.trim());
+                        section(&mut self.root, "nokk")["board_token"] =
+                            serde_json::json!(self.board_token_input.trim());
+                        self.save();
+                        let config = crate::api::ApiConfig::from_value(&self.root);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.board_test_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::boards::fetch_boards(&config));
+                        });
+                    }
+                });
+                if let Some(msg) = &self.board_test_msg {
+                    ui.label(RichText::new(msg).size(9.0).color(palette.muted));
+                }
+                ui.label(
+                    RichText::new("Il gettone resta in dock.json e non compare nei log.")
+                        .size(9.0)
+                        .color(palette.muted),
+                );
 
                 ui.label(RichText::new("Pomodoro").size(10.5).color(palette.muted));
                 ui.horizontal(|ui| {
