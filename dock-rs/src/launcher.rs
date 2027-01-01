@@ -1421,6 +1421,8 @@ pub enum CmdAction {
     CalendarOpen,
     /// Apre il task manager nella dock.
     TasksOpen,
+    /// Apre le impostazioni della dock (menu Impostazioni del launcher).
+    DockSettings,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1883,6 +1885,20 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             icon: "TK".to_owned(),
             action: CmdAction::TasksOpen,
         }],
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "impostazioni".to_owned(),
+        title: "Impostazioni".to_owned(),
+        subtitle: "Apri le impostazioni nella dock".to_owned(),
+        icon: "IM".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&["impostazioni", "settings", "configura", "preferenze"]),
+        action: CmdAction::DockSettings,
+        secondary: Vec::new(),
         copy: None,
         folder: None,
         admin: None,
@@ -3240,6 +3256,18 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
         CmdAction::TasksOpen => {
             let path = config_path.with_file_name("tasks.open");
             let _ = std::fs::write(&path, "{}");
+            ExecOutcome::Close
+        }
+        CmdAction::DockSettings => {
+            let mut root = read_config(config_path);
+            if !root.is_object() {
+                root = serde_json::json!({});
+            }
+            if !root.get("ui").is_some_and(serde_json::Value::is_object) {
+                root["ui"] = serde_json::json!({});
+            }
+            root["ui"]["open_settings"] = serde_json::json!(true);
+            let _ = write_config(config_path, &root);
             ExecOutcome::Close
         }
         CmdAction::CalendarCreate { title, date, time } => {

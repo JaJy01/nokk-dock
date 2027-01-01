@@ -5194,6 +5194,20 @@ impl eframe::App for Dock {
             }
         }
         self.drain();
+        // Apertura impostazioni richiesta dal launcher (menu «Impostazioni»).
+        if self
+            .root
+            .get("ui")
+            .and_then(|value| value.get("open_settings"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            section(&mut self.root, "ui")["open_settings"] = Value::Bool(false);
+            self.save();
+            self.tab = Tab::Settings;
+            self.set_target(true);
+            ctx.request_repaint();
+        }
         self.debug_sizes(&ctx);
         self.sync_art(&ctx);
         // Al primo fotogramma si dà alla finestra la misura e il posto giusti.

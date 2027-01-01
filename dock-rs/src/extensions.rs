@@ -1026,6 +1026,100 @@ pub fn interpret_output(output: &RunOutput, timeout_secs: u64) -> ExtensionOutpu
     }
 }
 
+// ---------------------------------------------------------------- strumenti per NOKK
+
+/// Riassunto di un'estensione (o di un suo comando) che NOKK può richiamare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NokkTool {
+    pub extension_id: String,
+    pub extension_title: String,
+    pub command: String,
+    pub command_title: String,
+    pub description: String,
+    pub keywords: Vec<String>,
+    pub enabled: bool,
+    pub callable: bool,
+}
+
+/// Elenca i comandi delle estensioni come strumenti per NOKK.
+pub fn nokk_tools(extensions: &[Extension]) -> Vec<NokkTool> {
+    let mut tools = Vec::new();
+    for extension in extensions {
+        let callable = extension.error.is_none()
+            && extension.script.is_some()
+            && !extension.manifest.commands.is_empty();
+        for command in &extension.manifest.commands {
+            tools.push(NokkTool {
+                extension_id: extension.id.clone(),
+                extension_title: if extension.manifest.title.is_empty() {
+                    extension.id.clone()
+                } else {
+                    extension.manifest.title.clone()
+                },
+                command: command.name.clone(),
+                command_title: command.title.clone(),
+                description: command.description.clone(),
+                keywords: command.keywords.clone(),
+                enabled: extension.enabled,
+                callable,
+            });
+        }
+    }
+    tools
+}
+
+/// Punteggio di adattamento di una richiesta in linguaggio naturale a uno strumento.
+pub fn nokk_tool_score(query: &str, tool: &NokkTool) -> f64 {
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return 0.0;
+    }
+    let haystack = format!(
+        "{} {} {} {}",
+        tool.extension_title, tool.command_title, tool.description, tool.keywords.join(" ")
+    )
+    .to_lowercase();
+    let mut score = 0.0;
+    for word in &words {
+        if haystack.contains(word) {
+            score += 1.0;
+        }
+    }
+    // Premio se la frase contiene una parola chiave esatta.
+    for keyword in &tool.keywords {
+        if query.contains(&keyword.to_lowercase()) {
+            score += 1.5;
+        }
+    }
+    // Premio per parole tipiche di azione.
+    for action in ["tira", "lancia", "avvia", "apri", "calcola"] {
+        if query.contains(action) && haystack.contains(action) {
+            score += 0.5;
+        }
+    }
+    score
+}
+
+/// Sceglie lo strumento NOKK più adatto alla richiesta. Restituisce `None`
+/// se nessuno supera la soglia minima.
+pub fn select_nokk_tool(query: &str, tools: &[NokkTool]) -> Option<NokkTool> {
+    let mut best: Option<(f64, NokkTool)> = None;
+    for tool in tools {
+        if !tool.enabled || !tool.callable {
+            continue;
+        }
+        let score = nokk_tool_score(query, tool);
+        if score >= 1.5 {
+            match &best {
+                Some((best_score, _)) if score <= *best_score => {}
+                _ => best = Some((score, tool.clone())),
+            }
+        }
+    }
+    best.map(|(_, tool)| tool)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,6 +1506,60 @@ mod tests {
             "il timeout non ha chiuso i figli: {:?}",
             output.elapsed
         );
+    }
+
+    #[test]
+    fn nokk_selects_dice_coin_timer_and_none() {
+        let tools = vec![
+            NokkTool {
+                extension_id: "dado".to_owned(),
+                extension_title: "Dado".to_owned(),
+                command: "roll".to_owned(),
+                command_title: "Tira un dado".to_owned(),
+                description: "Tira un dado a sei facce".to_owned(),
+                keywords: vec!["dado".to_owned(), "random".to_owned()],
+                enabled: true,
+                callable: true,
+            },
+            NokkTool {
+                extension_id: "moneta".to_owned(),
+                extension_title: "Moneta".to_owned(),
+                command: "flip".to_owned(),
+                command_title: "Lancia una moneta".to_owned(),
+                description: "Testa o croce".to_owned(),
+                keywords: vec!["moneta".to_owned(), "testa".to_owned(), "croce".to_owned()],
+                enabled: true,
+                callable: true,
+            },
+            NokkTool {
+                extension_id: "cronometro".to_owned(),
+                extension_title: "Cronometro".to_owned(),
+                command: "start".to_owned(),
+                command_title: "Avvia cronometro".to_owned(),
+                description: "Conta il tempo".to_owned(),
+                keywords: vec!["cronometro".to_owned(), "timer".to_owned()],
+                enabled: true,
+                callable: true,
+            },
+        ];
+        assert_eq!(
+            select_nokk_tool("tira un dado", &tools).map(|tool| tool.extension_id),
+            Some("dado".to_owned())
+        );
+        assert_eq!(
+            select_nokk_tool("lancia una moneta", &tools).map(|tool| tool.extension_id),
+            Some("moneta".to_owned())
+        );
+        assert_eq!(
+            select_nokk_tool("avvia il cronometro", &tools).map(|tool| tool.extension_id),
+            Some("cronometro".to_owned())
+        );
+        assert!(select_nokk_tool("che tempo fa oggi", &tools).is_none());
+        // Strumento disabilitato o non richiamabile non viene scelto.
+        let mut disabled = tools.clone();
+        disabled[0].enabled = false;
+        assert!(select_nokk_tool("tira un dado", &disabled).is_none() ||
+            select_nokk_tool("tira un dado", &disabled).map(|t| t.extension_id) != Some("dado".to_owned()));
     }
 
     #[test]
