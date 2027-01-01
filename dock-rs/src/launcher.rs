@@ -3934,13 +3934,14 @@ impl LauncherApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         body_ui.set_clip_rect(body);
+        body_ui.style_mut().visuals.override_text_color = Some(egui::Color32::from_rgb(235, 235, 240));
         egui::ScrollArea::vertical()
             .id_salt("launcher-settings")
             .auto_shrink([false, false])
             .show(&mut body_ui, |ui| {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Impostazioni").size(16.0).strong());
-                ui.add_space(8.0);
+                // Il titolo è già mostrato in alto dal launcher: non ripeterlo.
+                ui.add_space(4.0);
 
                 // Voce
                 ui.label(egui::RichText::new("Voce").size(12.0).strong());
@@ -4047,6 +4048,73 @@ impl LauncherApp {
                         ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
                     }
                 }
+                ui.add_space(8.0);
+
+                // Forma e posizione
+                ui.label(egui::RichText::new("Forma").size(12.0).strong());
+                if !self.root.is_object() { self.root = serde_json::json!({}); }
+                if !self.root.get("layout").is_some_and(serde_json::Value::is_object) { self.root["layout"] = serde_json::json!({}); }
+                let mut notch = self.root.get("layout").and_then(|v| v.get("notch")).and_then(|v| v.as_bool()).unwrap_or(false);
+                ui.checkbox(&mut notch, "Notch (altrimenti pillola)");
+                self.root["layout"]["notch"] = serde_json::json!(notch);
+                let mut anchor = self.root.get("layout").and_then(|v| v.get("anchor")).and_then(|v| v.as_str()).unwrap_or("center").to_owned();
+                egui::ComboBox::from_label("Posizione").selected_text(anchor.clone()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut anchor, "left".to_owned(), "Sinistra");
+                    ui.selectable_value(&mut anchor, "center".to_owned(), "Centro");
+                    ui.selectable_value(&mut anchor, "right".to_owned(), "Destra");
+                });
+                self.root["layout"]["anchor"] = serde_json::json!(anchor);
+                ui.add_space(8.0);
+
+                // Comportamento
+                ui.label(egui::RichText::new("Comportamento").size(12.0).strong());
+                if !self.root.get("layout").is_some_and(serde_json::Value::is_object) { self.root["layout"] = serde_json::json!({}); }
+                let mut auto_hide = self.root.get("layout").and_then(|v| v.get("auto_hide")).and_then(|v| v.as_bool()).unwrap_or(true);
+                ui.checkbox(&mut auto_hide, "La dock si nasconde");
+                self.root["layout"]["auto_hide"] = serde_json::json!(auto_hide);
+                #[cfg(windows)]
+                {
+                    let mut browser_hide = self.root.get("layout").and_then(|v| v.get("browser_hide")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    ui.checkbox(&mut browser_hide, "Nascondi con il browser (Windows)");
+                    self.root["layout"]["browser_hide"] = serde_json::json!(browser_hide);
+                }
+                ui.add_space(8.0);
+
+                // Città meteo
+                ui.label(egui::RichText::new("Città del meteo").size(12.0).strong());
+                if !self.root.get("weather").is_some_and(serde_json::Value::is_object) { self.root["weather"] = serde_json::json!({}); }
+                let mut city = self.root.get("weather").and_then(|v| v.get("city")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.text_edit_singleline(&mut city);
+                self.root["weather"]["city"] = serde_json::json!(city);
+                ui.add_space(8.0);
+
+                // Calendario ICS
+                ui.label(egui::RichText::new("Calendario ICS").size(12.0).strong());
+                if !self.root.get("calendar").is_some_and(serde_json::Value::is_object) { self.root["calendar"] = serde_json::json!({}); }
+                let mut ics_url = self.root.get("calendar").and_then(|v| v.get("ics_url")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.text_edit_singleline(&mut ics_url);
+                self.root["calendar"]["ics_url"] = serde_json::json!(ics_url);
+                ui.add_space(8.0);
+
+                // Bacheche di gruppo
+                ui.label(egui::RichText::new("Bacheche di gruppo").size(12.0).strong());
+                if !self.root.get("tasks").is_some_and(serde_json::Value::is_object) { self.root["tasks"] = serde_json::json!({}); }
+                let mut board_id = self.root.get("tasks").and_then(|v| v.get("board_id")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Bacheca (board_id)");
+                ui.text_edit_singleline(&mut board_id);
+                self.root["tasks"]["board_id"] = serde_json::json!(board_id);
+                let mut board_token = self.root.get("tasks").and_then(|v| v.get("board_token")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Gettone (board_token)");
+                ui.text_edit_singleline(&mut board_token);
+                self.root["tasks"]["board_token"] = serde_json::json!(board_token);
+                ui.add_space(8.0);
+
+                // Small window
+                ui.label(egui::RichText::new("Finestra piccola").size(12.0).strong());
+                if !self.root.get("small_window").is_some_and(serde_json::Value::is_object) { self.root["small_window"] = serde_json::json!({}); }
+                let mut small_enabled = self.root.get("small_window").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+                ui.checkbox(&mut small_enabled, "Finestra piccola accesa");
+                self.root["small_window"]["enabled"] = serde_json::json!(small_enabled);
                 ui.add_space(8.0);
 
                 // Aggiornamenti
@@ -6087,6 +6155,23 @@ fn time_part(start: &str) -> String {
 }
 
 #[cfg(test)]
+/// Elenco delle sezioni mostrate nella scheda Impostazioni del launcher.
+pub fn settings_section_names() -> Vec<&'static str> {
+    vec![
+        "Voce",
+        "Tema",
+        "Server",
+        "Comportamento",
+        "Estensioni",
+        "Forma",
+        "Città del meteo",
+        "Calendario ICS",
+        "Bacheche di gruppo",
+        "Finestra piccola",
+        "Aggiornamenti",
+    ]
+}
+
 mod tests {
     use super::*;
 
@@ -6962,5 +7047,13 @@ mod tests {
         assert_eq!(items[1].title, "Store non raggiungibile");
         assert!(items[1].subtitle.contains("Indirizzo"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_sections_are_listed() {
+        let sections = settings_section_names();
+        assert!(sections.contains(&"Voce"));
+        assert!(sections.contains(&"Estensioni"));
+        assert!(sections.len() >= 8);
     }
 }

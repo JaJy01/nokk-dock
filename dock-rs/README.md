@@ -7,7 +7,7 @@ leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
 
-**Versione corrente:** 0.5.3 — scheda Impostazioni nel launcher, interruttori NOKK per estensioni, esecuzione strumenti
+**Versione corrente:** 0.5.4 — scheda Impostazioni completa nel launcher, etichette leggibili, scroll
 su Windows: la dock si nasconde quando una finestra copre la sua zona e resta
 visibile sul desktop e quando il mouse è sulla dock.
 
