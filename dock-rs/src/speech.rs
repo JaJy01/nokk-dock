@@ -8,6 +8,21 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use std::io::Read;
+use std::sync::Mutex;
+
+static LAST_TINYASR_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Ultimo errore della trascrizione TinyASR, per mostrarlo nelle impostazioni.
+pub fn set_last_tinyasr_error(message: Option<String>) {
+    if let Ok(mut guard) = LAST_TINYASR_ERROR.lock() {
+        *guard = message;
+    }
+}
+
+/// Legge l'ultimo errore della trascrizione TinyASR.
+pub fn last_tinyasr_error() -> Option<String> {
+    LAST_TINYASR_ERROR.lock().ok().and_then(|guard| guard.clone())
+}
 
 /// Nome del pacchetto italiano di TinyASR (inglese, spagnolo, italiano, portoghese).
 pub const TINYASR_PACK: &str = "en-es-it-pt";
@@ -144,15 +159,32 @@ pub fn transcribe_with_tinyasr(wav: &[u8], dir: &Path) -> Result<String, String>
 }
 
 fn pcm_from_wav(wav: &[u8]) -> Result<Vec<f32>, String> {
-    if wav.len() < 44 {
-        return Err("WAV non valido.".to_owned());
+    // Trova il blocco "data" dell'intestazione WAV (non sempre è a 44 byte).
+    let mut offset = 12usize;
+    let mut data_offset = None;
+    while offset + 8 <= wav.len() {
+        let tag = &wav[offset..offset + 4];
+        let size = u32::from_le_bytes([wav[offset + 4], wav[offset + 5], wav[offset + 6], wav[offset + 7]]) as usize;
+        if tag == b"data" {
+            data_offset = Some(offset + 8);
+            break;
+        }
+        offset += 8 + size;
+        if size == 0 {
+            break;
+        }
     }
-    // Salta l'intestazione WAV da 44 byte.
-    let pcm = &wav[44..];
+    let Some(data_offset) = data_offset else {
+        return Err("WAV non valido: blocco audio mancante.".to_owned());
+    };
+    let pcm = &wav[data_offset..];
     let mut audio = Vec::with_capacity(pcm.len() / 2);
     for pair in pcm.chunks_exact(2) {
         let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
         audio.push(sample);
+    }
+    if audio.is_empty() {
+        return Err("WAV non valido: nessun campione audio.".to_owned());
     }
     Ok(audio)
 }

@@ -90,6 +90,8 @@ pub struct VoiceConfig {
     pub phonlet_model_path: String,
     /// Percorso del file keywords.json per Phonlet Wake.
     pub phonlet_keywords_path: String,
+    /// Frase da riconoscere con Phonlet Wake (deve essere nel keywords.json).
+    pub phonlet_phrase: String,
 }
 
 impl Default for VoiceConfig {
@@ -103,6 +105,7 @@ impl Default for VoiceConfig {
             wake_engine: "default".to_owned(),
             phonlet_model_path: String::new(),
             phonlet_keywords_path: String::new(),
+            phonlet_phrase: "hey nokk".to_owned(),
         }
     }
 }
@@ -153,6 +156,12 @@ impl VoiceConfig {
             .and_then(Value::as_str)
             .map(|value| value.trim().to_owned())
             .unwrap_or_default();
+        let phonlet_phrase = voice
+            .and_then(|value| value.get("phonlet_phrase"))
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "hey nokk".to_owned());
         Self {
             stt_url,
             language,
@@ -162,6 +171,7 @@ impl VoiceConfig {
             wake_engine,
             phonlet_model_path,
             phonlet_keywords_path,
+            phonlet_phrase,
         }
     }
 }
@@ -777,9 +787,18 @@ pub fn transcribe_with_mode(
         let dir = crate::speech::tinyasr_dir();
         if crate::speech::tinyasr_ready(&dir) {
             match crate::speech::transcribe_with_tinyasr(wav, &dir) {
-                Ok(text) => return Ok(text),
-                Err(_) => {}
+                Ok(text) => {
+                    crate::speech::set_last_tinyasr_error(None);
+                    return Ok(text);
+                }
+                Err(error) => {
+                    crate::speech::set_last_tinyasr_error(Some(error));
+                }
             }
+        } else {
+            crate::speech::set_last_tinyasr_error(Some(
+                "Modello TinyASR mancante o non valido in %APPDATA%\\nokk\\tinyasr\\.".to_owned(),
+            ));
         }
     }
     if !voice.stt_url.is_empty() {
@@ -1264,6 +1283,16 @@ mod tests {
         assert!(custom.stt_url.is_empty());
         assert_eq!(custom.language, "en");
         assert_eq!(health_url("http://127.0.0.1:8010/transcribe"), "http://127.0.0.1:8010/health");
+    }
+
+    #[test]
+    fn voice_config_reads_phonlet_phrase() {
+        let config = VoiceConfig::from_value(&json!({}));
+        assert_eq!(config.phonlet_phrase, "hey nokk");
+        let custom = VoiceConfig::from_value(&json!({ "voice": { "phonlet_phrase": "  ciao nokk  " } }));
+        assert_eq!(custom.phonlet_phrase, "ciao nokk");
+        let empty = VoiceConfig::from_value(&json!({ "voice": { "phonlet_phrase": "   " } }));
+        assert_eq!(empty.phonlet_phrase, "hey nokk");
     }
 
     #[test]
