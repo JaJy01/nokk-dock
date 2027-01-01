@@ -4,6 +4,7 @@
 //! runtime (link dinamico), così la build non dipende da file nativi.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Nome del motore wake word memorizzato in dock.json.
@@ -77,6 +78,119 @@ pub fn native_library_candidates(model_path: &str) -> Vec<PathBuf> {
     candidates
 }
 
+/// Cartella dei dati della dock che contiene i file Phonlet Wake.
+pub fn phonlet_dir() -> PathBuf {
+    let config = crate::api::config_path();
+    config
+        .parent()
+        .map(|parent| parent.join("phonlet"))
+        .unwrap_or_else(|| PathBuf::from("phonlet"))
+}
+
+/// Vero se la libreria nativa `kws_engine.dll` è presente sul percorso di ricerca.
+pub fn phonlet_engine_present(model_path: &str) -> bool {
+    native_library_candidates(model_path)
+        .iter()
+        .any(|path| file_nonempty(path))
+}
+
+/// URL del pacchetto nativo di Phonlet Wake per Windows (release v0.1.0).
+pub const PHONLET_NATIVE_URL: &str =
+    "https://github.com/phonlet-ai/wake/releases/download/v0.1.0/wake-native-0.1.0-windows-x64.zip";
+/// URL del modello `en-1` di Phonlet Wake.
+pub const PHONLET_MODEL_URL: &str =
+    "https://github.com/phonlet-ai/wake/releases/download/v0.1.0/phonlet-wake-en-1.pwake";
+/// URL di un file keywords.json di esempio (frasi inglesi).
+pub const PHONLET_KEYWORDS_URL: &str =
+    "https://github.com/phonlet-ai/wake/releases/download/v0.1.0/phonlet-wake-en-1-keywords.json";
+
+/// Scarica e installa il motore Phonlet Wake nella cartella indicata.
+/// Restituisce i percorsi pronti (modello e keywords) tramite la cartella.
+pub fn download_phonlet_engine(dir: &Path, on_progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    use std::process::Command;
+    fs::create_dir_all(dir).map_err(|error| format!("Cartella non creabile: {error}"))?;
+    let zip_path = dir.join("wake-native-0.1.0-windows-x64.zip");
+    download_file(PHONLET_NATIVE_URL, &zip_path, on_progress)?;
+    #[cfg(windows)]
+    {
+        let status = Command::new("tar")
+            .args(["-xf", zip_path.to_str().unwrap_or_default(), "-C", dir.to_str().unwrap_or_default()])
+            .status()
+            .map_err(|error| format!("Estrazione non riuscita: {error}"))?;
+        if !status.success() {
+            return Err("Estrazione del motore Phonlet non riuscita.".to_owned());
+        }
+        let extracted = dir.join("wake-native-0.1.0").join("bin").join("kws_engine.dll");
+        if extracted.is_file() {
+            let _ = fs::copy(&extracted, dir.join("kws_engine.dll"));
+        }
+    }
+    let _ = fs::remove_file(&zip_path);
+    download_file(PHONLET_MODEL_URL, &dir.join("phonlet-wake-en-1.pwake"), on_progress)?;
+    download_file(PHONLET_KEYWORDS_URL, &dir.join("phonlet-wake-en-1-keywords.json"), on_progress)?;
+    Ok(())
+}
+
+fn download_file(url: &str, target: &Path, on_progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(300)))
+        .build()
+        .new_agent();
+    let response = agent.get(url).call().map_err(|error| format!("Download non riuscito: {error}"))?;
+    if response.status().as_u16() >= 400 {
+        return Err(format!("Download non riuscito (HTTP {}).", response.status().as_u16()));
+    }
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut reader = response.into_body().into_reader();
+    let mut file_bytes = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).map_err(|error| format!("Download non riuscito: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        file_bytes.extend_from_slice(&buffer[..read]);
+        downloaded += read as u64;
+        on_progress(downloaded, total);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("Cartella non creabile: {error}"))?;
+    }
+    fs::write(target, &file_bytes).map_err(|error| format!("Salvataggio non riuscito: {error}"))?;
+    Ok(())
+}
+
+/// Inserisce la soglia dello slider in ogni frase del file keywords, così
+/// il valore del file non sovrascrive la sensibilità scelta dall'utente.
+pub fn inject_sensitivity(json: &str, value: f64) -> String {
+    let mut parsed: serde_json::Value = match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(_) => return json.to_owned(),
+    };
+    let value = serde_json::json!(value);
+    if let Some(keywords) = parsed.get_mut("keywords").and_then(|items| items.as_array_mut()) {
+        for keyword in keywords.iter_mut() {
+            if let Some(object) = keyword.as_object_mut() {
+                object.insert("sensitivity".to_owned(), value.clone());
+            }
+        }
+    } else if let Some(keywords) = parsed.as_array_mut() {
+        for keyword in keywords.iter_mut() {
+            if let Some(object) = keyword.as_object_mut() {
+                object.insert("sensitivity".to_owned(), value.clone());
+            }
+        }
+    }
+    serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_owned())
+}
+
 /// Rileva se la wake word è presente nel WAV usando Phonlet Wake.
 pub fn phonlet_detects(
     model_path: &str,
@@ -99,7 +213,12 @@ pub fn phonlet_detects(
         type FinishFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
         type DeleteFn = unsafe extern "C" fn(*mut c_void);
 
-        let json = read_keywords(keywords_path)?;
+        let raw_json = read_keywords(keywords_path)?;
+        // La soglia dello slider (0..1, 0 = pochi falsi positivi,
+        // 1 = più reattivo) viene imposta su ogni frase, così il valore
+        // del file keywords.json non la sovrascrive.
+        let sensitivity_value = (sensitivity.clamp(1, 10) as f64) / 10.0;
+        let json = inject_sensitivity(&raw_json, sensitivity_value);
         let count = keyword_count_from_json(&json);
         if count <= 0 {
             return Err("File keywords non valido.".to_owned());
@@ -235,8 +354,39 @@ mod tests {
     }
 
     #[test]
+    fn phonlet_engine_present_is_false_for_missing_files() {
+        assert!(!phonlet_engine_present("/tmp/does-not-exist/model.pwake"));
+    }
+
+    #[test]
+    fn phonlet_dir_is_next_to_config() {
+        // Non verifica il percorso assoluto: controlla solo il nome della cartella.
+        assert!(phonlet_dir().ends_with("phonlet"));
+    }
+
+    #[test]
     fn file_name_parses_basename() {
         assert_eq!(file_name(r"C:\data\model.pwake"), "model.pwake");
         assert_eq!(file_name("/tmp/keywords.json"), "keywords.json");
+    }
+
+    #[test]
+    fn inject_sensitivity_overrides_each_keyword() {
+        let input = r#"{ "keywords": [ { "name": "hey nokk", "threshold_loose": -1.0, "threshold_strict": -0.5 }, { "name": "nock", "sensitivity": 0.1 } ] }"#;
+        let output = inject_sensitivity(input, 0.7);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        for keyword in parsed["keywords"].as_array().unwrap() {
+            assert_eq!(keyword["sensitivity"].as_f64().unwrap(), 0.7);
+        }
+        // Anche la forma array nuda viene gestita.
+        let bare = r#"[ { "name": "a" }, { "name": "b" } ]"#;
+        let out = inject_sensitivity(bare, 0.3);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+        for keyword in parsed.as_array().unwrap() {
+            assert_eq!(keyword["sensitivity"].as_f64().unwrap(), 0.3);
+        }
+        // JSON non valido: si restituisce il testo originale.
+        assert_eq!(inject_sensitivity("not json", 0.5), "not json");
     }
 }

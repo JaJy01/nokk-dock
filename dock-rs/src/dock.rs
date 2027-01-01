@@ -711,6 +711,7 @@ pub struct Dock {
     /// Ultimo messaggio delle impostazioni (avvio automatico, ricarica).
     notice: Option<String>,
     left_at: Option<Instant>,
+    popup_grace_until: Option<Instant>,
     config_path: PathBuf,
     api_ready: bool,
     placed: bool,
@@ -749,6 +750,8 @@ pub struct Dock {
     /// Download del modello TinyASR in corso.
     tinyasr_download_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     tinyasr_download_progress: Option<Arc<Mutex<(u64, u64)>>>,
+    phonlet_download_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    phonlet_download_progress: Option<Arc<Mutex<(u64, u64)>>>,
     /// In attesa dei tasti per la scorciatoia del launcher.
     hotkey_capture: bool,
     /// Estensioni lette nella scheda Impostazioni.
@@ -933,6 +936,7 @@ impl Dock {
             received_notice: None,
             notice: None,
             left_at: None,
+            popup_grace_until: None,
             config_path,
             api_ready,
             placed: false,
@@ -950,6 +954,8 @@ impl Dock {
             voice_test: None,
             tinyasr_download_rx: None,
             tinyasr_download_progress: None,
+            phonlet_download_rx: None,
+            phonlet_download_progress: None,
             assistant_state: crate::assistant::AssistantState::Idle,
             assistant_pulse: 0.0,
             assistant_pulse_velocity: 0.0,
@@ -986,6 +992,32 @@ impl Dock {
                 self.tab = self.tabs[0];
             }
         }
+    }
+
+    /// Regione di hover che include la dock e, se aperto, il popup del menu.
+    /// Il margine copre il percorso cursore → menu.
+    pub fn hover_region(panel: Rect, popup: Option<Rect>) -> Rect {
+        let mut region = panel.expand(6.0);
+        if let Some(popup) = popup {
+            region = region.union(popup.expand(12.0));
+        }
+        region
+    }
+
+    /// Vero se la dock deve restare aperta: popup aperto o cursore nella regione.
+    pub fn should_keep_open(popup_open: bool, pointer_in_region: bool) -> bool {
+        popup_open || pointer_in_region
+    }
+
+    /// Vero se l'auto-hide deve nascondere la dock. L'ascolto della wake word
+    /// attivo la tiene visibile, come un popup aperto.
+    pub fn auto_hide_hidden(
+        auto_hide: bool,
+        target_open: bool,
+        listening_active: bool,
+        fullscreen: bool,
+    ) -> bool {
+        auto_hide && !target_open && !listening_active && fullscreen
     }
 
     /// Dimensione del pannello aperto: le impostazioni hanno una riga in più.
@@ -2611,6 +2643,52 @@ impl Dock {
         }
     }
 
+    fn start_phonlet_download(&mut self) {
+        let progress = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+        let progress_clone = progress.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = crate::phonlet::phonlet_dir();
+            let result = crate::phonlet::download_phonlet_engine(&dir, &|done, total| {
+                if let Ok(mut guard) = progress_clone.lock() {
+                    *guard = (done, total);
+                }
+            });
+            let _ = tx.send(result);
+        });
+        self.phonlet_download_rx = Some(rx);
+        self.phonlet_download_progress = Some(progress);
+    }
+
+    fn poll_phonlet_download(&mut self) {
+        let finished = if let Some(rx) = &self.phonlet_download_rx {
+            match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(_) => Some(Err("Download interrotto.".to_owned())),
+            }
+        } else {
+            None
+        };
+        if let Some(result) = finished {
+            self.phonlet_download_rx = None;
+            self.phonlet_download_progress = None;
+            match result {
+                Ok(()) => {
+                    let dir = crate::phonlet::phonlet_dir();
+                    section(&mut self.root, "voice")["phonlet_model_path"] =
+                        Value::String(dir.join("phonlet-wake-en-1.pwake").to_string_lossy().to_string());
+                    section(&mut self.root, "voice")["phonlet_keywords_path"] =
+                        Value::String(dir.join("phonlet-wake-en-1-keywords.json").to_string_lossy().to_string());
+                    self.save();
+                    self.notice = Some("Motore Phonlet scaricato.".to_owned());
+                }
+                Err(message) => self.notice = Some(message),
+            }
+            crate::voice::notify_settings_changed();
+        }
+    }
+
     /// Vero se una prova dal vivo sta usando il microfono.
     fn voice_test_running(&self) -> bool {
         self.voice_test
@@ -3975,6 +4053,7 @@ impl Dock {
                 let voice_cfg = crate::voice::VoiceConfig::from_value(&self.root);
                 let test_running = self.voice_test_running();
                 self.poll_tinyasr_download();
+                self.poll_phonlet_download();
 
                 // Motore del parlato (opzionale): TinyASR on-device, predefinito
                 // resta il servizio Python.
@@ -4029,6 +4108,15 @@ impl Dock {
                     if !ready && self.tinyasr_download_rx.is_none() {
                         ui.label(RichText::new("Modello mancante o non valido: uso il predefinito.").size(9.0).color(palette.muted));
                     }
+                    if let Some(error) = crate::speech::last_tinyasr_error() {
+                        ui.label(RichText::new(format!("Errore TinyASR: {error}")).size(9.0).color(palette.muted));
+                    }
+                    if let Some(info) = crate::speech::last_tinyasr_download_info() {
+                        ui.label(RichText::new(format!("Download: {info}")).size(8.5).color(palette.muted));
+                    }
+                    if let Some(error) = crate::speech::last_tinyasr_download_error() {
+                        ui.label(RichText::new(format!("Errore download: {error}")).size(8.5).color(palette.muted));
+                    }
                 }
 
                 // Motore della wake word (opzionale): Phonlet Wake.
@@ -4050,6 +4138,26 @@ impl Dock {
                     crate::voice::notify_settings_changed();
                 }
                 if wake_choice == "phonlet" {
+                    ui.label(
+                        RichText::new("Phonlet Wake: rilevamento wake word per una frase a scelta. Serve kws_engine.dll (Windows), un modello .pwake e un keywords.json generato per la frase.")
+                            .size(8.5)
+                            .color(palette.muted),
+                    );
+                    // Frase da riconoscere.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Frase wake").size(9.0).color(palette.muted));
+                        let mut phrase = voice_cfg.phonlet_phrase.clone();
+                        let field = ui.add(egui::TextEdit::singleline(&mut phrase).desired_width(160.0));
+                        if field.lost_focus() && phrase != voice_cfg.phonlet_phrase {
+                            section(&mut self.root, "voice")["phonlet_phrase"] = Value::String(phrase.clone());
+                            self.save();
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Genera keywords.json per questa frase su https://phonletai.com/generator (o con wake-threshold) e poi selezionalo qui.")
+                            .size(8.5)
+                            .color(palette.muted),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Modello Phonlet").size(9.0).color(palette.muted));
                         if chip(ui, "Scegli file", false, &palette) {
@@ -4076,14 +4184,39 @@ impl Dock {
                     if !keywords_path.is_empty() {
                         ui.label(RichText::new(crate::phonlet::file_name(&keywords_path)).size(9.0).color(palette.muted));
                     }
+                    let engine_present = crate::phonlet::phonlet_engine_present(&model_path);
                     let ready = crate::phonlet::phonlet_ready(&model_path, &keywords_path);
+                    ui.label(
+                        RichText::new(if engine_present {
+                            "Motore kws_engine.dll: presente."
+                        } else {
+                            "Motore kws_engine.dll: mancante."
+                        })
+                        .size(9.0)
+                        .color(palette.muted),
+                    );
                     if !ready {
                         ui.label(RichText::new("File mancanti o non validi: uso il predefinito.").size(9.0).color(palette.muted));
                     } else {
                         ui.label(RichText::new("Phonlet Wake pronto.").size(9.0).color(palette.muted));
                     }
+                    if let Some(progress) = &self.phonlet_download_progress {
+                        if let Ok(guard) = progress.lock() {
+                            let (done, total) = *guard;
+                            if total > 0 {
+                                ui.label(RichText::new(format!("Download: {} / {} MB", done / 1_000_000, total / 1_000_000)).size(9.0).color(palette.muted));
+                            }
+                        }
+                    }
+                    if self.phonlet_download_rx.is_none() {
+                        if chip(ui, "Scarica motore Phonlet", false, &palette) {
+                            self.start_phonlet_download();
+                        }
+                    } else {
+                        ui.label(RichText::new("Download in corso…").size(9.0).color(palette.muted));
+                    }
                     ui.label(
-                        RichText::new("Su Windows serve kws_engine.dll sul percorso di ricerca (stessa cartella del modello o del dock).")
+                        RichText::new("Se il download non basta: scarica wake-native-0.1.0-windows-x64.zip da GitHub (phonlet-ai/wake), estrai kws_engine.dll accanto al modello o al dock, e scarica il modello .pwake. Nessun account richiesto.")
                             .size(8.5)
                             .color(palette.muted),
                     );
@@ -5139,6 +5272,20 @@ impl eframe::App for Dock {
             }
         }
         self.drain();
+        // Apertura impostazioni richiesta dal launcher (menu «Impostazioni»).
+        if self
+            .root
+            .get("ui")
+            .and_then(|value| value.get("open_settings"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            section(&mut self.root, "ui")["open_settings"] = Value::Bool(false);
+            self.save();
+            self.tab = Tab::Settings;
+            self.set_target(true);
+            ctx.request_repaint();
+        }
         self.debug_sizes(&ctx);
         self.sync_art(&ctx);
         // Al primo fotogramma si dà alla finestra la misura e il posto giusti.
@@ -5400,9 +5547,12 @@ impl eframe::App for Dock {
 
         // A schermo intero la barra si ritira, e torna appena si esce. Il
         // pannello aperto resta: l'utente lo sta usando.
-        let hidden = self.layout.auto_hide
-            && !self.target_open
-            && crate::native::fullscreen_active();
+        let hidden = Dock::auto_hide_hidden(
+            self.layout.auto_hide,
+            self.target_open,
+            crate::voice::wake_listening_active(),
+            crate::native::fullscreen_active(),
+        );
         if hidden != self.hidden {
             self.hidden = hidden;
             ctx.request_repaint();
@@ -5417,7 +5567,7 @@ impl eframe::App for Dock {
         let dock_rect = ctx
             .input(|input| input.viewport().outer_rect.or(input.viewport().inner_rect));
         let mouse_on_dock = ui.rect_contains_pointer(panel);
-        let detected = if self.layout.browser_hide {
+        let detected = if self.layout.browser_hide && !crate::voice::wake_listening_active() {
             match dock_rect {
                 Some(rect) => crate::native::should_hide_dock(
                     (
@@ -5477,14 +5627,64 @@ impl eframe::App for Dock {
             )
         };
         // Con un browser in primo piano il pannello si chiude da solo, tranne
-        // quando il puntatore è sopra la dock (l'utente la sta usando).
-        let hovering = ui.rect_contains_pointer(panel);
-        if self.browser_mode && self.target_open && !hovering {
+        // quando il puntatore è sopra la dock (l'utente la sta usando) o è aperto
+        // un menu a tendina o un popup (fanno parte della dock).
+        // I menu a tendina (Motore del parlato, wake, microfono) sono finestre
+        // separate gestite da egui: le rileviamo anche quando ctx.any_popup_open()
+        // non le vede, e teniamo la regione di hover aggiornata col loro rettangolo.
+        let mut combo_open = false;
+        let mut popup_rect: Option<Rect> = None;
+        for salt in ["motore-parlato", "motore-wake", "voce-microfono"] {
+            let id = egui::Id::new(salt);
+            if egui::ComboBox::is_open(&ctx, id) {
+                combo_open = true;
+                let popup_id = id.with("popup");
+                if let Some(rect) = ctx.memory(|memory| memory.area_rect(popup_id)) {
+                    popup_rect = Some(match popup_rect {
+                        Some(existing) => existing.union(rect),
+                        None => rect,
+                    });
+                }
+            }
+        }
+        let popup_open = ctx.any_popup_open() || combo_open;
+        let pointer = ctx.input(|input| input.pointer.hover_pos());
+        let pointer_on_panel = ui.rect_contains_pointer(panel);
+        let region = Self::hover_region(panel, popup_rect);
+        let pointer_in_region = pointer.map(|pos| region.contains(pos)).unwrap_or(false);
+        let hovering = Self::should_keep_open(popup_open, pointer_on_panel || pointer_in_region);
+        // Log temporaneo per diagnosticare il menu a tendina.
+        if self.target_open {
+            let log_path = crate::api::config_path()
+                .parent()
+                .map(|p| p.join("autohide.log"))
+                .unwrap_or_else(|| std::path::PathBuf::from("autohide.log"));
+            let line = format!(
+                "popup_open={} pointer={:?} panel={:?} region={:?} hovering={} browser_mode={} target_open={}\n",
+                popup_open, pointer, panel, region, hovering, self.browser_mode, self.target_open
+            );
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        }
+        if popup_open {
+            self.popup_grace_until = Some(Instant::now() + Duration::from_millis(1000));
+        }
+        let in_grace = self
+            .popup_grace_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        if self.browser_mode && self.target_open && !hovering && !popup_open && !in_grace {
             self.set_target(false);
         }
-        if ui.rect_contains_pointer(watch) {
+        if popup_open || in_grace || ui.rect_contains_pointer(watch) {
             self.left_at = None;
             self.set_target(true);
+            if in_grace {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         } else if self.target_open {
             match self.left_at {
                 Some(at) if at.elapsed() >= COLLAPSE_AFTER => self.set_target(false),
@@ -6124,6 +6324,28 @@ fn time_part(start: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hover_region_includes_popup_with_margin() {
+        let panel = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 50.0));
+        let popup = Rect::from_min_max(egui::pos2(120.0, 60.0), egui::pos2(220.0, 160.0));
+        let region = Dock::hover_region(panel, Some(popup));
+        assert!(region.contains(egui::pos2(150.0, 100.0)));
+        assert!(Dock::should_keep_open(true, false));
+        assert!(Dock::should_keep_open(false, true));
+        assert!(!Dock::should_keep_open(false, false));
+    }
+
+    #[test]
+    fn listening_keeps_dock_visible_during_auto_hide() {
+        // Ascolto attivo: niente nascondimento, anche a schermo intero.
+        assert!(!Dock::auto_hide_hidden(true, false, true, true));
+        // Ascolto spento: il comportamento normale resta.
+        assert!(Dock::auto_hide_hidden(true, false, false, true));
+        assert!(!Dock::auto_hide_hidden(false, false, false, true));
+        assert!(!Dock::auto_hide_hidden(true, true, false, true));
+        assert!(!Dock::auto_hide_hidden(true, false, false, false));
+    }
 
     #[test]
     fn the_default_accent_is_white_with_dark_text() {

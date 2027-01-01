@@ -106,6 +106,8 @@ struct AskApp {
     streaming: Option<String>,
     busy: bool,
     copied: bool,
+    /// Lettura ad alta voce della risposta nella schedina.
+    audio_enabled: bool,
     auto_ask: bool,
     /// Cattura in corso: il thread manda indietro lo scatto.
     capture: Option<Receiver<Result<crate::capture::Shot, String>>>,
@@ -527,6 +529,52 @@ fn load_texture(ctx: &egui::Context, path: &str) -> Option<(egui::TextureHandle,
     Some((handle, (width, height)))
 }
 
+/// Legge il testo ad alta voce usando il TTS locale di Windows (SAPI).
+/// Nessuna finestra: PowerShell gira nascosto e si chiude dopo la frase.
+fn speak_text(text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let text = text.to_owned();
+    #[cfg(windows)]
+    {
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            // Sceglie una voce italiana migliore (Elsa/Isabella) se presente,
+            // poi regola ritmo e volume. Il testo arriva dalla variabile d'ambiente
+            // per evitare problemi di virgolette nella riga di comando.
+            let script = r#"
+                Add-Type -AssemblyName System.Speech
+                $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+                $preferred = @('Elsa', 'Isabella')
+                $voice = $null
+                foreach ($name in $preferred) {
+                    $match = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name -like "*$name*" } | Select-Object -First 1
+                    if ($match) { $voice = $match.VoiceInfo.Name; break }
+                }
+                if (-not $voice) {
+                    $match = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'it*' } | Select-Object -First 1
+                    if ($match) { $voice = $match.VoiceInfo.Name }
+                }
+                if ($voice) { $s.SelectVoice($voice) }
+                $s.Rate = 1
+                $s.Volume = 100
+                $s.Speak($env:NOKK_TTS_TEXT)
+                $s.Dispose()
+            "#;
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+                .env("NOKK_TTS_TEXT", &text)
+                .creation_flags(0x0800_0000)
+                .status();
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+    }
+}
+
 impl AskApp {
     fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
         let root = std::fs::read_to_string(&args.config)
@@ -535,6 +583,7 @@ impl AskApp {
             .unwrap_or(serde_json::Value::Null);
         let small = args.small;
         let small_cfg = crate::small::SmallWindowConfig::from_root(&root);
+        let audio_enabled = small_cfg.audio;
         let palette = if small {
             Palette::from_dock(&root)
         } else {
@@ -613,6 +662,7 @@ impl AskApp {
             streaming: None,
             busy: false,
             copied: false,
+            audio_enabled,
             auto_ask: args.ask_now,
             capture: None,
             capturing: false,
@@ -763,15 +813,23 @@ impl AskApp {
                     self.history.push(("user".to_owned(), question.clone()));
                     self.history.push(("assistant".to_owned(), text.clone()));
                     self.history = self.history.split_off(self.history.len().saturating_sub(12));
+                    let answer = if self.small {
+                        crate::small::compact_text(&text, self.small_cfg.answer_limit())
+                    } else {
+                        text.clone()
+                    };
                     self.conversation.push(Exchange {
                         question,
-                        answer: text,
+                        answer: answer.clone(),
                         error: false,
                         fallback,
                     });
                     self.streaming = None;
                     self.busy = false;
                     self.has_reply = true;
+                    if crate::small::should_speak(self.audio_enabled, &answer) {
+                        speak_text(&answer);
+                    }
                     self.idle_deadline = None;
                     self.follow_up = self.conversation_mode;
                     self.approval = None;
@@ -1810,6 +1868,7 @@ impl AskApp {
             ctx.all_styles_mut(|style| style.visuals.override_text_color = Some(text));
         }
         self.small_cfg = cfg;
+        self.audio_enabled = cfg.audio;
         ctx.request_repaint_after(wait);
     }
 
@@ -1843,14 +1902,23 @@ impl AskApp {
             palette.muted,
         );
         let close_rect = Rect::from_min_size(egui::pos2(inner.right() - 60.0, top), Vec2::new(60.0, 24.0));
-        let copy_rect = Rect::from_min_size(
+        let audio_rect = Rect::from_min_size(
             egui::pos2(close_rect.left() - 6.0 - 60.0, top),
+            Vec2::new(60.0, 24.0),
+        );
+        let copy_rect = Rect::from_min_size(
+            egui::pos2(audio_rect.left() - 6.0 - 60.0, top),
             Vec2::new(60.0, 24.0),
         );
         let mut close = false;
         let mut copy = false;
+        let mut audio_toggle = false;
         if pill(&mut content, close_rect, "Chiudi", false, &palette).clicked() {
             close = true;
+        }
+        let audio_label = if self.audio_enabled { "Audio" } else { "Muto" };
+        if pill(&mut content, audio_rect, audio_label, self.audio_enabled, &palette).clicked() {
+            audio_toggle = true;
         }
         let copy_label = if self.copied { "Copiato" } else { "Copia" };
         if pill(&mut content, copy_rect, copy_label, false, &palette).clicked() {
@@ -1969,6 +2037,17 @@ impl AskApp {
         }
         if copy {
             self.copy_answer(ctx);
+        }
+        if audio_toggle {
+            self.audio_enabled = !self.audio_enabled;
+            self.small_cfg.audio = self.audio_enabled;
+            let mut root = std::fs::read_to_string(&self.config_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+            if !root.is_object() { root = serde_json::json!({}); }
+            self.small_cfg.write_to(&mut root);
+            let _ = std::fs::write(&self.config_path, serde_json::to_string_pretty(&root).unwrap_or_default());
         }
         if close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

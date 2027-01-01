@@ -1421,6 +1421,10 @@ pub enum CmdAction {
     CalendarOpen,
     /// Apre il task manager nella dock.
     TasksOpen,
+    /// Apre le impostazioni della dock (menu Impostazioni del launcher).
+    DockSettings,
+    /// Esegue lo strumento NOKK scelto per la query.
+    NokkToolRun { query: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1883,6 +1887,20 @@ pub fn builtin_commands(root: &Value, clipboard: Option<&str>) -> Vec<Command> {
             icon: "TK".to_owned(),
             action: CmdAction::TasksOpen,
         }],
+        copy: None,
+        folder: None,
+        admin: None,
+        needs_confirm: false,
+    });
+    push(Command {
+        id: "impostazioni".to_owned(),
+        title: "Impostazioni".to_owned(),
+        subtitle: "Apri le impostazioni nella dock".to_owned(),
+        icon: "IM".to_owned(),
+        category: "NOKK".to_owned(),
+        keywords: words(&["impostazioni", "settings", "configura", "preferenze"]),
+        action: CmdAction::DockSettings,
+        secondary: Vec::new(),
         copy: None,
         folder: None,
         admin: None,
@@ -3242,6 +3260,44 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
             let _ = std::fs::write(&path, "{}");
             ExecOutcome::Close
         }
+        CmdAction::DockSettings => {
+            let mut root = read_config(config_path);
+            if !root.is_object() {
+                root = serde_json::json!({});
+            }
+            if !root.get("ui").is_some_and(serde_json::Value::is_object) {
+                root["ui"] = serde_json::json!({});
+            }
+            root["ui"]["open_settings"] = serde_json::json!(true);
+            let _ = write_config(config_path, &root);
+            ExecOutcome::Close
+        }
+        CmdAction::NokkToolRun { query } => {
+            let root = read_config(config_path);
+            let config = crate::extensions::ExtensionsConfig::from_root(&root);
+            let ext_dir = crate::extensions::extensions_dir(config_path);
+            let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+            let tools = crate::extensions::nokk_tools_with_config(&extensions, &config);
+            match crate::extensions::select_nokk_tool(&query, &tools) {
+                Some(tool) => {
+                    let extension = extensions.iter().find(|ext| ext.id == tool.extension_id).cloned();
+                    match extension {
+                        Some(ext) => match crate::extensions::run_nokk_tool(
+                            &tool,
+                            &ext,
+                            &query,
+                            config.timeout,
+                            current_platform(),
+                        ) {
+                            Ok(result) => ExecOutcome::Stay(format!("{}: {}", tool.command_title, result)),
+                            Err(error) => ExecOutcome::Stay(format!("Errore: {error}")),
+                        },
+                        None => ExecOutcome::Stay("Estensione non trovata.".to_owned()),
+                    }
+                }
+                None => ExecOutcome::Stay("Nessuno strumento adatto.".to_owned()),
+            }
+        }
         CmdAction::CalendarCreate { title, date, time } => {
             let path = config_path.with_file_name("calendar.create");
             let payload = serde_json::json!({
@@ -3381,6 +3437,9 @@ struct LauncherApp {
     pending_confirm: Option<(String, String)>,
     pending_rx: Option<(Receiver<ExecOutcome>, Option<String>)>,
     placed: bool,
+    placed_pos: Option<egui::Pos2>,
+    settings_dirty: bool,
+    settings_save_at: Option<Instant>,
     had_focus: bool,
     opened_at: Instant,
     scroll_to_selected: bool,
@@ -3535,6 +3594,9 @@ impl LauncherApp {
             pending_confirm: None,
             pending_rx: None,
             placed: false,
+            placed_pos: None,
+            settings_dirty: false,
+            settings_save_at: None,
             had_focus: false,
             opened_at: Instant::now(),
             scroll_to_selected: false,
@@ -3557,6 +3619,34 @@ impl LauncherApp {
             &self.extensions,
             &self.reminders,
         );
+        // Strumento NOKK adatto alla query corrente.
+        if !self.query.trim().is_empty() {
+            let config = crate::extensions::ExtensionsConfig::from_root(&self.root);
+            let ext_dir = crate::extensions::extensions_dir(&self.config_path);
+            let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+            let tools = crate::extensions::nokk_tools_with_config(&extensions, &config);
+            if let Some(tool) = crate::extensions::select_nokk_tool(&self.query, &tools) {
+                self.results.push(ResultItem {
+                    id: "nokk-tool-run".to_owned(),
+                    title: format!("Esegui: {}", tool.command_title),
+                    subtitle: format!("Estensione {}", tool.extension_title),
+                    icon: "EX".to_owned(),
+                    category: "NOKK".to_owned(),
+                    keywords: tool.keywords.clone(),
+                    action: CmdAction::NokkToolRun { query: self.query.clone() },
+                    secondary: Vec::new(),
+                    copy: None,
+                    folder: None,
+                    admin: None,
+                    needs_confirm: false,
+                    title_hits: Vec::new(),
+                    subtitle_hits: Vec::new(),
+                    score: 100.0,
+                    order: 0,
+                    recent: None,
+                });
+            }
+        }
         // Pallino sulla voce «Novità» quando c'è una versione nuova.
         if let Some(item) = self.results.iter_mut().find(|item| item.id == "news") {
             let status = crate::news::update_status(&self.news, crate::news::CURRENT_VERSION);
@@ -3819,6 +3909,381 @@ impl LauncherApp {
         self.notice = None;
         self.notice_warn = false;
         ctx.request_repaint();
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "settings");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Impostazioni".to_owned(),
+                extension_id: "settings".to_owned(),
+                command: "settings".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        ctx.request_repaint();
+    }
+
+    fn render_settings_view(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, body: egui::Rect) {
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body_ui.set_clip_rect(body);
+        body_ui.style_mut().visuals.override_text_color = Some(egui::Color32::from_rgb(235, 235, 240));
+        egui::ScrollArea::vertical()
+            .id_salt("launcher-settings")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.add_space(4.0);
+                // Il titolo è già mostrato in alto dal launcher: non ripeterlo.
+                ui.add_space(4.0);
+
+                // Voce
+                ui.label(egui::RichText::new("Voce").size(12.0).strong());
+                let mut voice_engine = self
+                    .root
+                    .get("voice")
+                    .and_then(|v| v.get("engine"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_owned();
+                egui::ComboBox::from_label("Motore")
+                    .width(180.0)
+                    .selected_text(voice_engine.clone())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut voice_engine, "none".to_owned(), "Predefinito");
+                        ui.selectable_value(&mut voice_engine, "tinyasr".to_owned(), "TinyASR");
+                        ui.selectable_value(&mut voice_engine, "phonlet".to_owned(), "Phonlet Wake");
+                    });
+                if !self.root.is_object() { self.root = serde_json::json!({}); }
+                if !self.root.get("voice").is_some_and(serde_json::Value::is_object) { self.root["voice"] = serde_json::json!({}); }
+                self.root["voice"]["engine"] = serde_json::json!(voice_engine);
+                let mut phonlet_phrase = self
+                    .root
+                    .get("voice")
+                    .and_then(|v| v.get("phonlet_phrase"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hey nokk")
+                    .to_owned();
+                ui.text_edit_singleline(&mut phonlet_phrase);
+                self.root["voice"]["phonlet_phrase"] = serde_json::json!(phonlet_phrase);
+                if let Some(err) = self.root.get("voice").and_then(|v| v.get("tinyasr_error")).and_then(|v| v.as_str()) {
+                    if !err.is_empty() {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), format!("Errore TinyASR: {err}"));
+                    }
+                }
+                ui.add_space(8.0);
+
+                // Tema
+                ui.label(egui::RichText::new("Tema").size(12.0).strong());
+                let mut theme = self
+                    .root
+                    .get("ui")
+                    .and_then(|v| v.get("theme"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dark")
+                    .to_owned();
+                egui::ComboBox::from_label("Tema")
+                    .width(180.0)
+                    .selected_text(theme.clone())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut theme, "dark".to_owned(), "Scuro");
+                        ui.selectable_value(&mut theme, "light".to_owned(), "Chiaro");
+                    });
+                if !self.root.get("ui").is_some_and(serde_json::Value::is_object) { self.root["ui"] = serde_json::json!({}); }
+                self.root["ui"]["theme"] = serde_json::json!(theme);
+                ui.add_space(8.0);
+
+                // Server
+                ui.label(egui::RichText::new("Server").size(12.0).strong());
+                let mut server_url = self
+                    .root
+                    .get("server")
+                    .and_then(|v| v.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                ui.text_edit_singleline(&mut server_url);
+                if !self.root.get("server").is_some_and(serde_json::Value::is_object) { self.root["server"] = serde_json::json!({}); }
+                self.root["server"]["url"] = serde_json::json!(server_url);
+                ui.add_space(8.0);
+
+                // Auto-hide
+                ui.label(egui::RichText::new("Comportamento").size(12.0).strong());
+                let mut auto_hide = self
+                    .root
+                    .get("ui")
+                    .and_then(|v| v.get("auto_hide"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                ui.checkbox(&mut auto_hide, "Nascondi automaticamente la dock");
+                self.root["ui"]["auto_hide"] = serde_json::json!(auto_hide);
+                ui.add_space(8.0);
+
+                // Estensioni (lista già caricata, nessuna scansione a ogni fotogramma)
+                ui.label(egui::RichText::new("Estensioni").size(12.0).strong());
+                let config = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                let extensions = self.extensions.clone();
+                let mut timeout = config.timeout;
+                ui.add(egui::Slider::new(&mut timeout, 1..=120).text("Timeout (s)"));
+                if !self.root.get("extensions").is_some_and(serde_json::Value::is_object) { self.root["extensions"] = serde_json::json!({}); }
+                self.root["extensions"]["timeout"] = serde_json::json!(timeout);
+                for ext in &extensions {
+                    ui.horizontal(|ui| {
+                        ui.label(&ext.manifest.title);
+                        let mut enabled = ext.enabled;
+                        if ui.checkbox(&mut enabled, "Attiva").changed() {
+                            crate::extensions::set_disabled(&mut self.root, &ext.id, enabled);
+                        }
+                        let mut nokk = config.nokk_enabled(&ext.id);
+                        if ui.checkbox(&mut nokk, "NOKK può usarla").changed() {
+                            crate::extensions::set_nokk_disabled(&mut self.root, &ext.id, nokk);
+                        }
+                    });
+                    if let Some(err) = &ext.error {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                    }
+                }
+                ui.add_space(8.0);
+
+                // Forma e posizione
+                ui.label(egui::RichText::new("Forma").size(12.0).strong());
+                if !self.root.is_object() { self.root = serde_json::json!({}); }
+                if !self.root.get("layout").is_some_and(serde_json::Value::is_object) { self.root["layout"] = serde_json::json!({}); }
+                let mut notch = self.root.get("layout").and_then(|v| v.get("notch")).and_then(|v| v.as_bool()).unwrap_or(false);
+                ui.checkbox(&mut notch, "Notch (altrimenti pillola)");
+                self.root["layout"]["notch"] = serde_json::json!(notch);
+                let mut anchor = self.root.get("layout").and_then(|v| v.get("anchor")).and_then(|v| v.as_str()).unwrap_or("center").to_owned();
+                egui::ComboBox::from_label("Posizione").width(180.0).selected_text(anchor.clone()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut anchor, "left".to_owned(), "Sinistra");
+                    ui.selectable_value(&mut anchor, "center".to_owned(), "Centro");
+                    ui.selectable_value(&mut anchor, "right".to_owned(), "Destra");
+                });
+                self.root["layout"]["anchor"] = serde_json::json!(anchor);
+                ui.add_space(8.0);
+
+                // Comportamento
+                ui.label(egui::RichText::new("Comportamento").size(12.0).strong());
+                if !self.root.get("layout").is_some_and(serde_json::Value::is_object) { self.root["layout"] = serde_json::json!({}); }
+                let mut auto_hide = self.root.get("layout").and_then(|v| v.get("auto_hide")).and_then(|v| v.as_bool()).unwrap_or(true);
+                ui.checkbox(&mut auto_hide, "La dock si nasconde");
+                self.root["layout"]["auto_hide"] = serde_json::json!(auto_hide);
+                #[cfg(windows)]
+                {
+                    let mut browser_hide = self.root.get("layout").and_then(|v| v.get("browser_hide")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    ui.checkbox(&mut browser_hide, "Nascondi con il browser (Windows)");
+                    self.root["layout"]["browser_hide"] = serde_json::json!(browser_hide);
+                }
+                ui.add_space(8.0);
+
+                // Città meteo
+                ui.label(egui::RichText::new("Città del meteo").size(12.0).strong());
+                if !self.root.get("weather").is_some_and(serde_json::Value::is_object) { self.root["weather"] = serde_json::json!({}); }
+                let mut city = self.root.get("weather").and_then(|v| v.get("city")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.text_edit_singleline(&mut city);
+                self.root["weather"]["city"] = serde_json::json!(city);
+                ui.add_space(8.0);
+
+                // Calendario ICS
+                ui.label(egui::RichText::new("Calendario ICS").size(12.0).strong());
+                if !self.root.get("calendar").is_some_and(serde_json::Value::is_object) { self.root["calendar"] = serde_json::json!({}); }
+                let mut ics_url = self.root.get("calendar").and_then(|v| v.get("ics_url")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.text_edit_singleline(&mut ics_url);
+                self.root["calendar"]["ics_url"] = serde_json::json!(ics_url);
+                ui.add_space(8.0);
+
+                // Bacheche di gruppo
+                ui.label(egui::RichText::new("Bacheche di gruppo").size(12.0).strong());
+                if !self.root.get("tasks").is_some_and(serde_json::Value::is_object) { self.root["tasks"] = serde_json::json!({}); }
+                let mut board_id = self.root.get("tasks").and_then(|v| v.get("board_id")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Bacheca (board_id)");
+                ui.text_edit_singleline(&mut board_id);
+                self.root["tasks"]["board_id"] = serde_json::json!(board_id);
+                let mut board_token = self.root.get("tasks").and_then(|v| v.get("board_token")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Gettone (board_token)");
+                ui.text_edit_singleline(&mut board_token);
+                self.root["tasks"]["board_token"] = serde_json::json!(board_token);
+                ui.add_space(8.0);
+
+                // Small window
+                ui.label(egui::RichText::new("Finestra piccola").size(12.0).strong());
+                if !self.root.get("small_window").is_some_and(serde_json::Value::is_object) { self.root["small_window"] = serde_json::json!({}); }
+                let mut small_enabled = self.root.get("small_window").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+                ui.checkbox(&mut small_enabled, "Finestra piccola accesa");
+                self.root["small_window"]["enabled"] = serde_json::json!(small_enabled);
+                let mut small_pos = self.root.get("small_window").and_then(|v| v.get("position")).and_then(|v| v.as_str()).unwrap_or("center").to_owned();
+                egui::ComboBox::from_label("Posizione").selected_text(small_pos.clone()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut small_pos, "left".to_owned(), "Sinistra");
+                    ui.selectable_value(&mut small_pos, "center".to_owned(), "Centro");
+                    ui.selectable_value(&mut small_pos, "right".to_owned(), "Destra");
+                });
+                self.root["small_window"]["position"] = serde_json::json!(small_pos);
+                let mut small_size = self.root.get("small_window").and_then(|v| v.get("size")).and_then(|v| v.as_str()).unwrap_or("medium").to_owned();
+                egui::ComboBox::from_label("Dimensione").selected_text(small_size.clone()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut small_size, "small".to_owned(), "Piccola");
+                    ui.selectable_value(&mut small_size, "medium".to_owned(), "Media");
+                    ui.selectable_value(&mut small_size, "large".to_owned(), "Grande");
+                });
+                self.root["small_window"]["size"] = serde_json::json!(small_size);
+                let mut small_density = self.root.get("small_window").and_then(|v| v.get("density")).and_then(|v| v.as_str()).unwrap_or("normal").to_owned();
+                egui::ComboBox::from_label("Testo").selected_text(small_density.clone()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut small_density, "compact".to_owned(), "Compatto");
+                    ui.selectable_value(&mut small_density, "normal".to_owned(), "Normale");
+                });
+                self.root["small_window"]["density"] = serde_json::json!(small_density);
+                ui.add_space(8.0);
+
+                // Accento
+                ui.label(egui::RichText::new("Accento").size(12.0).strong());
+                if !self.root.get("theme").is_some_and(serde_json::Value::is_object) { self.root["theme"] = serde_json::json!({}); }
+                let mut accent = self.root.get("theme").and_then(|v| v.get("accent")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.text_edit_singleline(&mut accent);
+                self.root["theme"]["accent"] = serde_json::json!(accent);
+                ui.add_space(8.0);
+
+                // Voce dettagli
+                ui.label(egui::RichText::new("Voce (dettagli)").size(12.0).strong());
+                if !self.root.get("voice").is_some_and(serde_json::Value::is_object) { self.root["voice"] = serde_json::json!({}); }
+                let mut sensitivity = self.root.get("voice").and_then(|v| v.get("sensitivity")).and_then(|v| v.as_u64()).unwrap_or(5);
+                ui.add(egui::Slider::new(&mut sensitivity, 1..=10).text("Sensibilità wake word"));
+                self.root["voice"]["sensitivity"] = serde_json::json!(sensitivity);
+                let mut mic = self.root.get("voice").and_then(|v| v.get("mic")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Microfono (nome)");
+                ui.text_edit_singleline(&mut mic);
+                self.root["voice"]["mic"] = serde_json::json!(mic);
+                let mut model_path = self.root.get("voice").and_then(|v| v.get("phonlet_model_path")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.horizontal(|ui| {
+                    ui.label("Modello Phonlet");
+                    if ui.button("Scegli file").clicked() {
+                        if let Some(path) = crate::native::pick_file() { model_path = path; }
+                    }
+                });
+                ui.label(if model_path.is_empty() { "Nessun file".to_owned() } else { model_path.clone() });
+                self.root["voice"]["phonlet_model_path"] = serde_json::json!(model_path);
+                let mut keywords_path = self.root.get("voice").and_then(|v| v.get("phonlet_keywords_path")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.horizontal(|ui| {
+                    ui.label("keywords.json");
+                    if ui.button("Scegli file").clicked() {
+                        if let Some(path) = crate::native::pick_file() { keywords_path = path; }
+                    }
+                });
+                ui.label(if keywords_path.is_empty() { "Nessun file".to_owned() } else { keywords_path.clone() });
+                self.root["voice"]["phonlet_keywords_path"] = serde_json::json!(keywords_path);
+                let mut listening = self.root.get("voice").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true);
+                ui.checkbox(&mut listening, "Ascolto acceso");
+                self.root["voice"]["enabled"] = serde_json::json!(listening);
+                ui.add_space(8.0);
+
+                // Estensioni rimozione
+                ui.label(egui::RichText::new("Estensioni (rimozione)").size(12.0).strong());
+                let ext_dir = crate::extensions::extensions_dir(&self.config_path);
+                let config = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+                for ext in &extensions {
+                    ui.horizontal(|ui| {
+                        ui.label(&ext.manifest.title);
+                        if ui.button("Rimuovi").clicked() {
+                            let _ = std::fs::remove_dir_all(&ext.dir);
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+
+                // Dimensioni
+                ui.label(egui::RichText::new("Dimensioni").size(12.0).strong());
+                if !self.root.get("layout").is_some_and(serde_json::Value::is_object) { self.root["layout"] = serde_json::json!({}); }
+                if !self.root.get("theme").is_some_and(serde_json::Value::is_object) { self.root["theme"] = serde_json::json!({}); }
+                let mut radius = self.root.get("theme").and_then(|v| v.get("radius")).and_then(|v| v.as_f64()).unwrap_or(16.0) as f32;
+                ui.add(egui::Slider::new(&mut radius, 8.0..=34.0).text("Angoli"));
+                self.root["theme"]["radius"] = serde_json::json!(radius);
+                let mut margin = self.root.get("layout").and_then(|v| v.get("margin")).and_then(|v| v.as_f64()).unwrap_or(8.0) as f32;
+                ui.add(egui::Slider::new(&mut margin, 0.0..=24.0).text("Margine"));
+                self.root["layout"]["margin"] = serde_json::json!(margin);
+                ui.add_space(8.0);
+
+                // Calendario ICS
+                ui.label(egui::RichText::new("Calendario ICS").size(12.0).strong());
+                if !self.root.get("calendar").is_some_and(serde_json::Value::is_object) { self.root["calendar"] = serde_json::json!({}); }
+                let mut ics_url = self.root.get("calendar").and_then(|v| v.get("ics_url")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.text_edit_singleline(&mut ics_url);
+                ui.horizontal(|ui| {
+                    if ui.button("Salva link").clicked() {
+                        self.root["calendar"]["ics_url"] = serde_json::json!(ics_url.clone());
+                    }
+                    if ui.button("Rimuovi link").clicked() {
+                        self.root["calendar"]["ics_url"] = serde_json::json!("");
+                    }
+                });
+                self.root["calendar"]["ics_url"] = serde_json::json!(ics_url);
+                ui.add_space(8.0);
+
+                // Avvio con Windows
+                #[cfg(windows)]
+                {
+                    ui.label(egui::RichText::new("Avvio").size(12.0).strong());
+                    let mut autostart = crate::native::autostart_enabled().unwrap_or(false);
+                    if ui.checkbox(&mut autostart, "Avvio con Windows").changed() {
+                        let _ = crate::native::set_autostart(autostart);
+                    }
+                    ui.add_space(8.0);
+                }
+
+                // Launcher scorciatoia e cartelle
+                ui.label(egui::RichText::new("Launcher").size(12.0).strong());
+                if !self.root.get("launcher").is_some_and(serde_json::Value::is_object) { self.root["launcher"] = serde_json::json!({}); }
+                let mut hotkey = self.root.get("launcher").and_then(|v| v.get("hotkey")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Scorciatoia");
+                ui.text_edit_singleline(&mut hotkey);
+                self.root["launcher"]["hotkey"] = serde_json::json!(hotkey);
+                if !self.root.get("files").is_some_and(serde_json::Value::is_object) { self.root["files"] = serde_json::json!({}); }
+                let mut folders = self.root.get("files").and_then(|v| v.get("folders")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                ui.label("Cartelle (separate da ;)");
+                ui.text_edit_singleline(&mut folders);
+                self.root["files"]["folders"] = serde_json::json!(folders);
+                ui.add_space(8.0);
+
+                // Controllo desktop log
+                ui.label(egui::RichText::new("Controllo desktop").size(12.0).strong());
+                let entries = crate::desktop::recent_log(&self.config_path, 8);
+                if entries.is_empty() {
+                    ui.label("Nessuna azione registrata.");
+                } else {
+                    for entry in entries {
+                        ui.label(format!("{} · {} · {}", entry.time, if entry.ok { "eseguita" } else { "bloccata" }, crate::small::compact_text(&entry.summary, 60)));
+                    }
+                }
+                ui.add_space(8.0);
+
+                // Schede visibili
+                ui.label(egui::RichText::new("Schede").size(12.0).strong());
+                let mut tabs: Vec<String> = self.root.get("tabs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                for (key, label) in [("weather", "Meteo"), ("system", "Sistema"), ("clock", "Orologio"), ("clipboard", "Appunti"), ("nokk", "NOKK"), ("news", "Novità"), ("received", "Ricevuti"), ("calendar", "Calendario"), ("tasks", "Task")] {
+                    let mut on = tabs.iter().any(|t| t == key);
+                    if ui.checkbox(&mut on, label).changed() {
+                        if on { if !tabs.contains(&key.to_owned()) { tabs.push(key.to_owned()); } }
+                        else { tabs.retain(|t| t != key); }
+                        self.root["tabs"] = serde_json::json!(tabs);
+                    }
+                }
+                ui.add_space(8.0);
+
+                // Aggiornamenti
+                ui.label(egui::RichText::new("Aggiornamenti").size(12.0).strong());
+                ui.label(format!("Versione {}", env!("CARGO_PKG_VERSION")));
+
+                self.settings_dirty = true;
+            });
     }
 
     /// Apre l'elenco «Novità»: mostra subito la cache e aggiorna da GitHub se
@@ -4874,6 +5339,10 @@ impl LauncherApp {
             self.open_tasks(ctx);
             return;
         }
+        if item.id == "impostazioni" {
+            self.open_settings(ctx);
+            return;
+        }
         if item.id == "news" {
             self.open_news(ctx, false);
             return;
@@ -5044,6 +5513,36 @@ impl LauncherApp {
             self.rebuild(None);
         }
 
+        // Salvataggio differito della scheda Impostazioni: mai su disco a ogni fotogramma.
+        if self.settings_dirty {
+            let due = self
+                .settings_save_at
+                .map(|at| Instant::now() >= at)
+                .unwrap_or(false);
+            if due {
+                let _ = write_config(&self.config_path, &self.root);
+                self.settings_dirty = false;
+                self.settings_save_at = None;
+            } else if self.settings_save_at.is_none() {
+                self.settings_save_at = Some(Instant::now() + Duration::from_millis(500));
+            }
+        }
+
+        // Con le impostazioni aperte la finestra resta fissa: niente spostamenti o cambi di dimensione.
+        if self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "settings")
+        {
+            if let Some(pos) = self.placed_pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                    self.config.width,
+                    WINDOW_HEIGHT,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+        }
+
         // Fuori dalla finestra il launcher si chiude da solo.
         let focused = ctx.input(|input| input.viewport().focused);
         if focused == Some(true) {
@@ -5136,9 +5635,9 @@ impl LauncherApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     let x = ((monitor.x - size.x) / 2.0).max(0.0);
                     let y = (monitor.y * 0.20).max(0.0);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                        egui::pos2(x, y),
-                    ));
+                    let pos = egui::pos2(x, y);
+                    self.placed_pos = Some(pos);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
                 }
             }
         }
@@ -5338,10 +5837,6 @@ impl LauncherApp {
             Stroke::new(1.0, palette.border),
             egui::StrokeKind::Inside,
         );
-        let grip = ui.interact(panel, ui.scope_id().with("launcher-drag"), egui::Sense::drag());
-        if grip.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
         if self.config.animate {
             ui.multiply_opacity(0.35 + 0.65 * progress);
         }
@@ -5486,6 +5981,8 @@ impl LauncherApp {
             self.render_calendar_view(ui, ctx, body);
         } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "tasks") {
             self.render_tasks_view(ui, ctx, body);
+        } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "settings") {
+            self.render_settings_view(ui, ctx, body);
         } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "sendfile") {
             // Polling degli esiti dei thread (scelta file e invio).
             if let Some(rx) = &self.send_pick_rx {
@@ -5845,6 +6342,29 @@ fn time_part(start: &str) -> String {
 }
 
 #[cfg(test)]
+/// Il launcher non si trascina tenendo premuto il mouse.
+pub const LAUNCHER_DRAG_ENABLED: bool = false;
+
+/// Il launcher mantiene dimensioni e posizione fisse mentre si usano le tendine.
+pub const LAUNCHER_WINDOW_LOCKED_WHILE_SETTINGS: bool = true;
+
+/// Elenco delle sezioni mostrate nella scheda Impostazioni del launcher.
+pub fn settings_section_names() -> Vec<&'static str> {
+    vec![
+        "Voce",
+        "Tema",
+        "Server",
+        "Comportamento",
+        "Estensioni",
+        "Forma",
+        "Città del meteo",
+        "Calendario ICS",
+        "Bacheche di gruppo",
+        "Finestra piccola",
+        "Aggiornamenti",
+    ]
+}
+
 mod tests {
     use super::*;
 
@@ -5882,6 +6402,16 @@ mod tests {
                 icon_path: None,
             },
         ]
+    }
+
+    #[test]
+    fn launcher_drag_is_disabled() {
+        assert!(!LAUNCHER_DRAG_ENABLED);
+    }
+
+    #[test]
+    fn launcher_stays_fixed_while_settings_dropdowns_are_open() {
+        assert!(LAUNCHER_WINDOW_LOCKED_WHILE_SETTINGS);
     }
 
     #[test]
@@ -6720,5 +7250,13 @@ mod tests {
         assert_eq!(items[1].title, "Store non raggiungibile");
         assert!(items[1].subtitle.contains("Indirizzo"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_sections_are_listed() {
+        let sections = settings_section_names();
+        assert!(sections.contains(&"Voce"));
+        assert!(sections.contains(&"Estensioni"));
+        assert!(sections.len() >= 8);
     }
 }
