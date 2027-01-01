@@ -322,21 +322,93 @@ static SMALL_APPLIED: std::sync::Mutex<
     Option<(isize, u8, i32, i32, i32, i32, std::time::Instant)>,
 > = std::sync::Mutex::new(None);
 
+/// Ultima regione applicata alla finestra: il ritaglio si aggiorna solo
+/// quando cambia davvero (misura, raggio o angoli).
+#[cfg(windows)]
+static CLIP_APPLIED: std::sync::Mutex<Option<(isize, i32, i32, i32, i32, i32)>> =
+    std::sync::Mutex::new(None);
 
+/// Rettangolo in pixel della regione arrotondata da applicare alla finestra.
+fn rounded_clip_bounds(
+    origin: eframe::egui::Rect,
+    panel: eframe::egui::Rect,
+    scale: f32,
+    radius: f32,
+) -> Option<(i32, i32, i32, i32, i32)> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let left = ((panel.left() - origin.left()) * scale).round() as i32;
+    let top = ((panel.top() - origin.top()) * scale).round() as i32;
+    let right = ((panel.right() - origin.left()) * scale).round() as i32;
+    let bottom = ((panel.bottom() - origin.top()) * scale).round() as i32;
+    if right - left < 2 || bottom - top < 2 {
+        return None;
+    }
+    let r = (radius.max(0.0) * scale).round() as i32;
+    Some((left, top, right, bottom, r))
+}
 
 /// Ritaglia la finestra sulla forma arrotondata del pannello: fuori da lì la
-/// Niente ritaglio con regione finestra: la regione è a 1 bit e taglierebbe gli
-/// angoli arrotondati con bordi a scala, rovinando l'antialias. Gli angoli si
-/// disegnano con egui a piena risoluzione, sulla finestra trasparente.
+/// finestra non esiste, quindi gli angoli mostrano sempre lo sfondo anche se
+/// il driver (HDR/AMD) ignora l'alpha del contenuto OpenGL. La trasparenza
+/// resta attiva per il disegno interno.
 #[cfg(windows)]
 pub fn clip_rounded(
-    _frame: &mut eframe::Frame,
-    _ctx: &eframe::egui::Context,
-    _origin: eframe::egui::Rect,
-    _panel: eframe::egui::Rect,
-    _radius: f32,
-    _square_top: bool,
+    frame: &mut eframe::Frame,
+    ctx: &eframe::egui::Context,
+    origin: eframe::egui::Rect,
+    panel: eframe::egui::Rect,
+    radius: f32,
+    square_top: bool,
 ) {
+    let Some(hwnd) = window_hwnd(frame) else {
+        return;
+    };
+    let Some((left, top, right, bottom, r)) =
+        rounded_clip_bounds(origin, panel, ctx.pixels_per_point(), radius)
+    else {
+        return;
+    };
+    let key = (hwnd as isize, left, top, right, bottom, r);
+    {
+        let last = CLIP_APPLIED
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if *last == Some(key) {
+            return;
+        }
+    }
+    unsafe {
+        let region = if r > 0 {
+            sys::CreateRoundRectRgn(left, top, right, bottom, r * 2, r * 2)
+        } else {
+            sys::CreateRectRgn(left, top, right, bottom)
+        };
+        if region.is_null() {
+            return;
+        }
+        let mut final_region = region;
+        if square_top && r > 0 {
+            let strip = sys::CreateRectRgn(left, top, right, top + r);
+            if !strip.is_null() {
+                sys::CombineRgn(region, region, strip, sys::RGN_OR);
+                sys::DeleteObject(strip);
+            }
+        }
+        if sys::SetWindowRgn(hwnd, final_region, 1) == 0 {
+            sys::DeleteObject(final_region);
+            final_region = std::ptr::null_mut();
+        }
+        if !final_region.is_null() {
+            let mut last = CLIP_APPLIED
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *last = Some(key);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1689,6 +1761,33 @@ pub fn window_scale_factor(_frame: &mut eframe::Frame) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rounded_clip_matches_the_panel_and_scale() {
+        let origin = eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::vec2(400.0, 80.0),
+        );
+        let panel = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(8.0, 8.0),
+            eframe::egui::vec2(300.0, 46.0),
+        );
+        assert_eq!(
+            rounded_clip_bounds(origin, panel, 1.25, 23.0),
+            Some((10, 10, 385, 68, 29))
+        );
+        // Una finestra troppo piccola non riceve una regione vuota.
+        let tiny = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(8.0, 8.0),
+            eframe::egui::vec2(1.0, 1.0),
+        );
+        assert_eq!(rounded_clip_bounds(origin, tiny, 1.0, 23.0), None);
+        // Un raggio negativo non rompe la regione.
+        assert_eq!(
+            rounded_clip_bounds(origin, panel, 1.0, -5.0),
+            Some((8, 8, 308, 54, 0))
+        );
+    }
 
     #[test]
     fn the_tray_icon_is_a_white_disc_with_a_black_letter() {

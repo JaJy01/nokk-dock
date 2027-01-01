@@ -293,7 +293,10 @@ fotogramma era la causa degli scatti su Windows.
   disegnare né ombra da proiettare, e il bordo chiaro di Windows 11 viene spento
   di nuovo ogni 2 secondi (`DWMWA_BORDER_COLOR` = nessun colore): winit lo
   rimette solo quando cambia attivazione o tema, e chiederlo a DWM a ogni
-  fotogramma faceva scattare le animazioni.
+  fotogramma faceva scattare le animazioni. Inoltre la finestra è ritagliata
+  sulla forma arrotondata con `SetWindowRgn`: sugli schermi o driver che
+  ignorano l'alpha del contenuto OpenGL, fuori dal pannello non resta un
+  rettangolo nero.
 - La scorciatoia globale del **launcher** (di base **Ctrl+Alt+Spazio**,
   modificabile in Impostazioni → Launcher) apre e chiude il launcher da
   qualunque programma. Impostazioni → Launcher mostra se è attiva o no e il
@@ -872,7 +875,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Duecentottantanove test coprono la parte senza interfaccia: priorità dei server NOKK, controllo di salute e chiavi separate (server principale preferito, ripiego sul locale, ritorno automatico al principale, chiavi per server, chiave principale mancante, 401 con ripiego sul locale, errore HTTP senza cambio server, tutti i server giù per la riserva), store delle
+Duecentonovanta test coprono la parte senza interfaccia: ritaglio arrotondato della finestra, priorità dei server NOKK, controllo di salute e chiavi separate (server principale preferito, ripiego sul locale, ritorno automatico al principale, chiavi per server, chiave principale mancante, 401 con ripiego sul locale, errore HTTP senza cambio server, tutti i server giù per la riserva), store delle
 estensioni (voci, download controllati, installazione e sostituzione con
 conferma, «Ricarica elenco», errori), ricevuti (parsing di
 `ricevuti.json` con tutti i tipi, file assente o rotto, percorso configurabile,
