@@ -760,6 +760,8 @@ pub struct Dock {
     ext_remove_pending: Option<String>,
     /// Cartelle per la ricerca file, come testo nel campo delle impostazioni.
     files_text: String,
+    /// Chiave API del server principale (nokk.main_api_key).
+    main_key: String,
     /// Campi di «NOKK di riserva» nelle impostazioni.
     fallback_key: String,
     fallback_url: String,
@@ -787,7 +789,9 @@ impl Dock {
         let files_text = crate::tools::FilesConfig::raw_text(&root);
         let fallback = crate::fallback::FallbackConfig::from_value(&root);
         let (inbox, weather_tx) = data::spawn(weather);
-        let api_ready = !crate::api::ApiConfig::from_value(&root).api_key.is_empty();
+        let api = crate::api::ApiConfig::from_value(&root);
+        let api_ready = api.configured();
+        let main_key = api.main_api_key;
         let news_cache = crate::news::cache_path(&config_path);
         let cached_news = crate::news::load_cache(&news_cache);
         let news = cached_news
@@ -963,6 +967,7 @@ impl Dock {
             extensions_loaded: false,
             ext_remove_pending: None,
             files_text,
+            main_key,
             fallback_key: fallback.api_key.clone(),
             fallback_url: fallback.provider_url.clone(),
             fallback_model: fallback.model.clone(),
@@ -2282,6 +2287,9 @@ impl Dock {
         self.city = WeatherSettings::from_value(&self.root).city.clone();
         self.files_text = crate::tools::FilesConfig::raw_text(&self.root);
         let fallback = crate::fallback::FallbackConfig::from_value(&self.root);
+        let api = crate::api::ApiConfig::from_value(&self.root);
+        self.api_ready = api.configured();
+        self.main_key = api.main_api_key;
         self.fallback_key = fallback.api_key.clone();
         self.fallback_url = fallback.provider_url.clone();
         self.fallback_model = fallback.model.clone();
@@ -5014,6 +5022,42 @@ impl Dock {
                     }
                 });
 
+                // Chiave separata per il server principale di Franz.
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Server principale NOKK")
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+                ui.label(
+                    RichText::new(
+                        "Chiave API separata per https://nokk.dpdns.org (creala sul sito in NOKK → Impostazioni → API). La chiave nokk.api_key resta solo per il server locale (base_url). Senza questa chiave il server principale viene saltato.",
+                    )
+                    .size(9.0)
+                    .color(palette.muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Chiave API principale")
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
+                    let field = api_key_field(ui, &mut self.main_key, "nokk_…");
+                    let enter = field.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if chip(ui, "Salva", false, &palette) || enter {
+                        let key = self.main_key.trim().to_owned();
+                        self.main_key = key.clone();
+                        section(&mut self.root, "nokk")["main_api_key"] =
+                            serde_json::json!(key);
+                        self.api_ready = crate::api::ApiConfig::from_value(&self.root).configured();
+                        self.save();
+                        self.notice = Some(
+                            "Chiave del server principale salvata in dock.json.".to_owned(),
+                        );
+                    }
+                });
+
                 // NOKK di riserva: chiave OpenRouter, provider e modello.
                 ui.add_space(2.0);
                 ui.label(
@@ -5725,15 +5769,20 @@ pub fn run(opaque: bool) -> eframe::Result {
 
 // ---------------------------------------------------------------- controlli
 
-/// Campo della chiave di riserva: una riga sola, mascherata. Accetta quello
-/// che si scrive e quello che si incolla con Ctrl+V.
-fn fallback_key_field(ui: &mut egui::Ui, key: &mut String) -> egui::Response {
+/// Campo di una chiave API: una riga sola, mascherata. Accetta quello che si
+/// scrive e quello che si incolla con Ctrl+V.
+fn api_key_field(ui: &mut egui::Ui, key: &mut String, hint: &str) -> egui::Response {
     ui.add_sized(
         [240.0, 24.0],
         egui::TextEdit::singleline(key)
             .password(true)
-            .hint_text("sk-or-v1-…"),
+            .hint_text(hint.to_owned()),
     )
+}
+
+/// Campo della chiave di riserva, con il suggerimento di OpenRouter.
+fn fallback_key_field(ui: &mut egui::Ui, key: &mut String) -> egui::Response {
+    api_key_field(ui, key, "sk-or-v1-…")
 }
 
 /// Pulsante rotondo dei controlli musicali; `true` se è stato premuto.

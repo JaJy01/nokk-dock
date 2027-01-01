@@ -636,9 +636,9 @@ impl AskApp {
             "Pronto.".to_owned()
         } else if fallback.configured() {
             "Pronto (NOKK di riserva).".to_owned()
-        } else if api.api_key.is_empty() {
+        } else if !api.has_any_key() {
             format!(
-                "Chiave API mancante: aggiungila in {} (nokk.api_key).",
+                "Chiave API mancante: aggiungila in {} (nokk.api_key o nokk.main_api_key).",
                 args.config.display()
             )
         } else {
@@ -721,9 +721,9 @@ impl AskApp {
         }
         let fallback = fallback_config(&self.config_path);
         if !self.api.configured() && !fallback.configured() {
-            self.status = if self.api.api_key.is_empty() && fallback.api_key.is_empty() {
+            self.status = if !self.api.has_any_key() && fallback.api_key.is_empty() {
                 "Chiave OpenRouter mancante: inseriscila in Impostazioni -> NOKK di riserva -> Chiave OpenRouter (non in API di NOKK).".to_owned()
-            } else if self.api.api_key.is_empty() {
+            } else if !self.api.has_any_key() {
                 "Chiave API NOKK mancante: creala in Impostazioni -> API (oppure usa solo NOKK di riserva).".to_owned()
             } else {
                 "Indica l'indirizzo di NOKK in dock.json.".to_owned()
