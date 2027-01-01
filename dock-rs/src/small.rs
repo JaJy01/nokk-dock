@@ -122,6 +122,7 @@ pub struct SmallWindowConfig {
     pub position: SmallPosition,
     pub size: SmallSize,
     pub density: SmallDensity,
+    pub audio: bool,
 }
 
 impl Default for SmallWindowConfig {
@@ -131,6 +132,7 @@ impl Default for SmallWindowConfig {
             position: SmallPosition::Right,
             size: SmallSize::Medium,
             density: SmallDensity::Compact,
+            audio: true,
         }
     }
 }
@@ -158,11 +160,16 @@ impl SmallWindowConfig {
             .and_then(Value::as_str)
             .map(SmallDensity::from_key)
             .unwrap_or(SmallDensity::Compact);
+        let audio = section
+            .and_then(|value| value.get("audio"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         Self {
             enabled,
             position,
             size,
             density,
+            audio,
         }
     }
 
@@ -176,6 +183,7 @@ impl SmallWindowConfig {
             "position": self.position.key(),
             "size": self.size.key(),
             "density": self.density.key(),
+            "audio": self.audio,
         });
     }
 
@@ -199,6 +207,11 @@ impl SmallWindowConfig {
             SmallSize::Large => 90,
         }
     }
+}
+
+/// Vero se la risposta va letta ad alta voce.
+pub fn should_speak(audio_enabled: bool, text: &str) -> bool {
+    audio_enabled && !text.trim().is_empty()
 }
 
 /// Testo su una riga, accorciato con «…»: niente elenchi lunghi nella
@@ -284,6 +297,15 @@ mod tests {
             SmallWindowConfig::from_root(&json!({ "small_window": { "density": "normal" } })).density,
             SmallDensity::Normal
         );
+        assert!(SmallWindowConfig::from_root(&json!({})).audio);
+        assert!(!SmallWindowConfig::from_root(&json!({ "small_window": { "audio": false } })).audio);
+    }
+
+    #[test]
+    fn should_speak_respects_audio_toggle() {
+        assert!(should_speak(true, "ciao"));
+        assert!(!should_speak(false, "ciao"));
+        assert!(!should_speak(true, "   "));
     }
 
     #[test]
@@ -304,12 +326,14 @@ mod tests {
             position: SmallPosition::Right,
             size: SmallSize::Large,
             density: SmallDensity::Normal,
+            audio: false,
         };
         config.write_to(&mut root);
         assert_eq!(root["small_window"]["enabled"], json!(false));
         assert_eq!(root["small_window"]["position"], json!("right"));
         assert_eq!(root["small_window"]["size"], json!("large"));
         assert_eq!(root["small_window"]["density"], json!("normal"));
+        assert_eq!(root["small_window"]["audio"], json!(false));
         // Le altre sezioni non cambiano.
         assert_eq!(root["nokk"]["desktop"], json!("on"));
         assert_eq!(root["theme"]["preset"], json!("mint"));
