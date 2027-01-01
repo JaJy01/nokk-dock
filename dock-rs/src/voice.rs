@@ -336,6 +336,10 @@ pub fn mic_in_list(mics: &[String], name: &str) -> bool {
 /// Cambia quando cambiano microfono o sensibilità: l'ascolto in corso si ferma
 /// e riparte con le impostazioni nuove.
 static SETTINGS_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Vero per qualche secondo dopo che la wake word ha aperto la schedina:
+/// la dock lo usa per restare visibile invece di nascondersi.
+static WAKE_LISTENING_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Maggiore di zero mentre un test dal vivo usa il microfono.
 static LISTEN_PAUSED: AtomicUsize = AtomicUsize::new(0);
 
@@ -349,6 +353,22 @@ pub fn notify_settings_changed() {
 
 pub fn listening_paused() -> bool {
     LISTEN_PAUSED.load(Ordering::SeqCst) > 0
+}
+
+/// Vero per qualche secondo dopo l'attivazione della wake word: la dock non
+/// si nasconde mentre la schedina si apre e resta visibile.
+pub fn wake_listening_active() -> bool {
+    WAKE_LISTENING_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Segna l'ascolto della wake word come attivo per `seconds` secondi, poi lo
+/// spegne da solo. Chiamato quando la wake word apre la schedina.
+pub fn set_wake_listening_active(seconds: u64) {
+    WAKE_LISTENING_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        WAKE_LISTENING_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 /// Tiene in pausa l'ascolto della wake word mentre un test usa il microfono.
@@ -1096,7 +1116,53 @@ fn launch_panel(question: Option<&str>) {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let _ = command.spawn();
+    let spawn_result = command.spawn();
+    // Traccia su file: se la schedina non si apre, il motivo è qui.
+    let log_path = config_path
+        .parent()
+        .map(|p| p.join("wake.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("wake.log"));
+    let line = match &spawn_result {
+        Ok(child) => format!(
+            "wake: avvio schedina ok (pid {}, small={}, question={:?})\n",
+            child.id(),
+            small,
+            question
+        ),
+        Err(error) => format!(
+            "wake: avvio schedina fallito: {error} (small={}, question={:?})\n",
+            small, question
+        ),
+    };
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+/// Suono breve all'attivazione della wake word: nessuna finestra, nessun file.
+/// Rispetta il mute della schedina (passare `audio_enabled`).
+pub fn wake_beep(audio_enabled: bool) {
+    if !audio_enabled {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        std::thread::spawn(|| {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn Beep(dwFreq: u32, dwDur: u32) -> i32;
+            }
+            unsafe {
+                let _ = Beep(880, 120);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = audio_enabled;
+    }
 }
 
 /// Ascolta in sottofondo la parola di attivazione e apre il pannello vocale.
@@ -1155,6 +1221,7 @@ pub fn spawn_wake_listener() {
             };
             // Se è scelto Phonlet Wake, lo si usa come rilevatore della parola;
             // se non trova nulla si passa oltre senza trascrivere.
+            let mut phonlet_triggered = false;
             if voice.wake_engine == "phonlet"
                 && crate::phonlet::phonlet_ready(&voice.phonlet_model_path, &voice.phonlet_keywords_path)
             {
@@ -1166,10 +1233,11 @@ pub fn spawn_wake_listener() {
                 ) {
                     Ok(false) => continue,
                     Err(_) => {}
-                    Ok(true) => {}
+                    Ok(true) => phonlet_triggered = true,
                 }
             }
             // Prima lettura veloce, solo per trovare la parola di attivazione.
+            let mut launched = false;
             match transcribe_with_mode(&api, &voice, &wav, false) {
                 Ok(text) => {
                     if let Some(rest) = wake_match(&text, &phrase) {
@@ -1186,10 +1254,25 @@ pub fn spawn_wake_listener() {
                             }
                         }
                         launch_panel(Some(&question));
+                        launched = true;
                         std::thread::sleep(Duration::from_secs(5));
                     }
                 }
                 Err(_) => std::thread::sleep(Duration::from_secs(4)),
+            }
+            // Con Phonlet la wake word è già confermata: anche se la
+            // trascrizione non trova la frase (o fallisce), la schedina si
+            // apre lo stesso, in ascolto, così Franz vede che NOKK ha sentito.
+            if phonlet_triggered && !launched {
+                launch_panel(None);
+                launched = true;
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            // Segnale sonoro e stato visibile: solo dopo l'apertura reale.
+            if launched {
+                let audio_enabled = crate::small::SmallWindowConfig::from_root(&root).audio;
+                wake_beep(audio_enabled);
+                set_wake_listening_active(15);
             }
         }
     });
@@ -1317,6 +1400,21 @@ mod tests {
         assert!(wake_level(MIN_SENSITIVITY) > wake_level(DEFAULT_SENSITIVITY));
         assert_eq!(wake_level(0), wake_level(MIN_SENSITIVITY));
         assert_eq!(wake_level(99), wake_level(MAX_SENSITIVITY));
+    }
+
+    #[test]
+    fn wake_listening_active_starts_off_and_can_be_set() {
+        // Stato di ascolto: spento di base.
+        crate::voice::set_wake_listening_active(0);
+        // Lo spegnimento è asincrono (thread): si aspetta un attimo.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!crate::voice::wake_listening_active());
+        crate::voice::set_wake_listening_active(10);
+        assert!(crate::voice::wake_listening_active());
+        // Lo si spegne di nuovo per non sporcare gli altri test.
+        crate::voice::set_wake_listening_active(0);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!crate::voice::wake_listening_active());
     }
 
     #[test]

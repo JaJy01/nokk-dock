@@ -1004,6 +1004,17 @@ impl Dock {
         popup_open || pointer_in_region
     }
 
+    /// Vero se l'auto-hide deve nascondere la dock. L'ascolto della wake word
+    /// attivo la tiene visibile, come un popup aperto.
+    pub fn auto_hide_hidden(
+        auto_hide: bool,
+        target_open: bool,
+        listening_active: bool,
+        fullscreen: bool,
+    ) -> bool {
+        auto_hide && !target_open && !listening_active && fullscreen
+    }
+
     /// Dimensione del pannello aperto: le impostazioni hanno una riga in più.
     fn open_size(&self) -> Vec2 {
         let window = self.layout.expanded_window();
@@ -5492,9 +5503,12 @@ impl eframe::App for Dock {
 
         // A schermo intero la barra si ritira, e torna appena si esce. Il
         // pannello aperto resta: l'utente lo sta usando.
-        let hidden = self.layout.auto_hide
-            && !self.target_open
-            && crate::native::fullscreen_active();
+        let hidden = Dock::auto_hide_hidden(
+            self.layout.auto_hide,
+            self.target_open,
+            crate::voice::wake_listening_active(),
+            crate::native::fullscreen_active(),
+        );
         if hidden != self.hidden {
             self.hidden = hidden;
             ctx.request_repaint();
@@ -5509,7 +5523,7 @@ impl eframe::App for Dock {
         let dock_rect = ctx
             .input(|input| input.viewport().outer_rect.or(input.viewport().inner_rect));
         let mouse_on_dock = ui.rect_contains_pointer(panel);
-        let detected = if self.layout.browser_hide {
+        let detected = if self.layout.browser_hide && !crate::voice::wake_listening_active() {
             match dock_rect {
                 Some(rect) => crate::native::should_hide_dock(
                     (
@@ -6271,6 +6285,17 @@ mod tests {
         assert!(Dock::should_keep_open(true, false));
         assert!(Dock::should_keep_open(false, true));
         assert!(!Dock::should_keep_open(false, false));
+    }
+
+    #[test]
+    fn listening_keeps_dock_visible_during_auto_hide() {
+        // Ascolto attivo: niente nascondimento, anche a schermo intero.
+        assert!(!Dock::auto_hide_hidden(true, false, true, true));
+        // Ascolto spento: il comportamento normale resta.
+        assert!(Dock::auto_hide_hidden(true, false, false, true));
+        assert!(!Dock::auto_hide_hidden(false, false, false, true));
+        assert!(!Dock::auto_hide_hidden(true, true, false, true));
+        assert!(!Dock::auto_hide_hidden(true, false, false, false));
     }
 
     #[test]
