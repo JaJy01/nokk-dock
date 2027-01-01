@@ -7,7 +7,7 @@ leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
 
-**Versione corrente:** 0.5.8 — fix menu a tendina auto-hide, TTS nascosto con voce italiana, wake word meno sensibile e slider effettivo
+**Versione corrente:** 0.5.9 — launcher: impostazioni più reattive, tendine senza spostare il launcher, trascinamento disattivato
 su Windows: la dock si nasconde quando una finestra copre la sua zona e resta
 visibile sul desktop e quando il mouse è sulla dock.
 

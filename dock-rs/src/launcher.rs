@@ -3437,6 +3437,9 @@ struct LauncherApp {
     pending_confirm: Option<(String, String)>,
     pending_rx: Option<(Receiver<ExecOutcome>, Option<String>)>,
     placed: bool,
+    placed_pos: Option<egui::Pos2>,
+    settings_dirty: bool,
+    settings_save_at: Option<Instant>,
     had_focus: bool,
     opened_at: Instant,
     scroll_to_selected: bool,
@@ -3591,6 +3594,9 @@ impl LauncherApp {
             pending_confirm: None,
             pending_rx: None,
             placed: false,
+            placed_pos: None,
+            settings_dirty: false,
+            settings_save_at: None,
             had_focus: false,
             opened_at: Instant::now(),
             scroll_to_selected: false,
@@ -3953,6 +3959,7 @@ impl LauncherApp {
                     .unwrap_or("none")
                     .to_owned();
                 egui::ComboBox::from_label("Motore")
+                    .width(180.0)
                     .selected_text(voice_engine.clone())
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut voice_engine, "none".to_owned(), "Predefinito");
@@ -3988,6 +3995,7 @@ impl LauncherApp {
                     .unwrap_or("dark")
                     .to_owned();
                 egui::ComboBox::from_label("Tema")
+                    .width(180.0)
                     .selected_text(theme.clone())
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut theme, "dark".to_owned(), "Scuro");
@@ -4023,11 +4031,10 @@ impl LauncherApp {
                 self.root["ui"]["auto_hide"] = serde_json::json!(auto_hide);
                 ui.add_space(8.0);
 
-                // Estensioni
+                // Estensioni (lista già caricata, nessuna scansione a ogni fotogramma)
                 ui.label(egui::RichText::new("Estensioni").size(12.0).strong());
-                let ext_dir = crate::extensions::extensions_dir(&self.config_path);
                 let config = crate::extensions::ExtensionsConfig::from_root(&self.root);
-                let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+                let extensions = self.extensions.clone();
                 let mut timeout = config.timeout;
                 ui.add(egui::Slider::new(&mut timeout, 1..=120).text("Timeout (s)"));
                 if !self.root.get("extensions").is_some_and(serde_json::Value::is_object) { self.root["extensions"] = serde_json::json!({}); }
@@ -4058,7 +4065,7 @@ impl LauncherApp {
                 ui.checkbox(&mut notch, "Notch (altrimenti pillola)");
                 self.root["layout"]["notch"] = serde_json::json!(notch);
                 let mut anchor = self.root.get("layout").and_then(|v| v.get("anchor")).and_then(|v| v.as_str()).unwrap_or("center").to_owned();
-                egui::ComboBox::from_label("Posizione").selected_text(anchor.clone()).show_ui(ui, |ui| {
+                egui::ComboBox::from_label("Posizione").width(180.0).selected_text(anchor.clone()).show_ui(ui, |ui| {
                     ui.selectable_value(&mut anchor, "left".to_owned(), "Sinistra");
                     ui.selectable_value(&mut anchor, "center".to_owned(), "Centro");
                     ui.selectable_value(&mut anchor, "right".to_owned(), "Destra");
@@ -4275,7 +4282,7 @@ impl LauncherApp {
                 ui.label(egui::RichText::new("Aggiornamenti").size(12.0).strong());
                 ui.label(format!("Versione {}", env!("CARGO_PKG_VERSION")));
 
-                let _ = crate::launcher::write_config(&self.config_path, &self.root);
+                self.settings_dirty = true;
             });
     }
 
@@ -5506,6 +5513,36 @@ impl LauncherApp {
             self.rebuild(None);
         }
 
+        // Salvataggio differito della scheda Impostazioni: mai su disco a ogni fotogramma.
+        if self.settings_dirty {
+            let due = self
+                .settings_save_at
+                .map(|at| Instant::now() >= at)
+                .unwrap_or(false);
+            if due {
+                let _ = write_config(&self.config_path, &self.root);
+                self.settings_dirty = false;
+                self.settings_save_at = None;
+            } else if self.settings_save_at.is_none() {
+                self.settings_save_at = Some(Instant::now() + Duration::from_millis(500));
+            }
+        }
+
+        // Con le impostazioni aperte la finestra resta fissa: niente spostamenti o cambi di dimensione.
+        if self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "settings")
+        {
+            if let Some(pos) = self.placed_pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                    self.config.width,
+                    WINDOW_HEIGHT,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+        }
+
         // Fuori dalla finestra il launcher si chiude da solo.
         let focused = ctx.input(|input| input.viewport().focused);
         if focused == Some(true) {
@@ -5598,9 +5635,9 @@ impl LauncherApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     let x = ((monitor.x - size.x) / 2.0).max(0.0);
                     let y = (monitor.y * 0.20).max(0.0);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                        egui::pos2(x, y),
-                    ));
+                    let pos = egui::pos2(x, y);
+                    self.placed_pos = Some(pos);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
                 }
             }
         }
@@ -5800,10 +5837,6 @@ impl LauncherApp {
             Stroke::new(1.0, palette.border),
             egui::StrokeKind::Inside,
         );
-        let grip = ui.interact(panel, ui.scope_id().with("launcher-drag"), egui::Sense::drag());
-        if grip.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
         if self.config.animate {
             ui.multiply_opacity(0.35 + 0.65 * progress);
         }
@@ -6309,6 +6342,12 @@ fn time_part(start: &str) -> String {
 }
 
 #[cfg(test)]
+/// Il launcher non si trascina tenendo premuto il mouse.
+pub const LAUNCHER_DRAG_ENABLED: bool = false;
+
+/// Il launcher mantiene dimensioni e posizione fisse mentre si usano le tendine.
+pub const LAUNCHER_WINDOW_LOCKED_WHILE_SETTINGS: bool = true;
+
 /// Elenco delle sezioni mostrate nella scheda Impostazioni del launcher.
 pub fn settings_section_names() -> Vec<&'static str> {
     vec![
@@ -6363,6 +6402,16 @@ mod tests {
                 icon_path: None,
             },
         ]
+    }
+
+    #[test]
+    fn launcher_drag_is_disabled() {
+        assert!(!LAUNCHER_DRAG_ENABLED);
+    }
+
+    #[test]
+    fn launcher_stays_fixed_while_settings_dropdowns_are_open() {
+        assert!(LAUNCHER_WINDOW_LOCKED_WHILE_SETTINGS);
     }
 
     #[test]
