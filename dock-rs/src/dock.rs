@@ -711,6 +711,7 @@ pub struct Dock {
     /// Ultimo messaggio delle impostazioni (avvio automatico, ricarica).
     notice: Option<String>,
     left_at: Option<Instant>,
+    popup_grace_until: Option<Instant>,
     config_path: PathBuf,
     api_ready: bool,
     placed: bool,
@@ -931,6 +932,7 @@ impl Dock {
             received_notice: None,
             notice: None,
             left_at: None,
+            popup_grace_until: None,
             config_path,
             api_ready,
             placed: false,
@@ -985,6 +987,21 @@ impl Dock {
                 self.tab = self.tabs[0];
             }
         }
+    }
+
+    /// Regione di hover che include la dock e, se aperto, il popup del menu.
+    /// Il margine copre il percorso cursore → menu.
+    pub fn hover_region(panel: Rect, popup: Option<Rect>) -> Rect {
+        let mut region = panel.expand(6.0);
+        if let Some(popup) = popup {
+            region = region.union(popup.expand(12.0));
+        }
+        region
+    }
+
+    /// Vero se la dock deve restare aperta: popup aperto o cursore nella regione.
+    pub fn should_keep_open(popup_open: bool, pointer_in_region: bool) -> bool {
+        popup_open || pointer_in_region
     }
 
     /// Dimensione del pannello aperto: le impostazioni hanno una riga in più.
@@ -5554,13 +5571,44 @@ impl eframe::App for Dock {
         // Con un browser in primo piano il pannello si chiude da solo, tranne
         // quando il puntatore è sopra la dock (l'utente la sta usando) o è aperto
         // un menu a tendina o un popup (fanno parte della dock).
-        let hovering = ui.rect_contains_pointer(panel) || ctx.any_popup_open();
-        if self.browser_mode && self.target_open && !hovering && !ctx.any_popup_open() {
+        let popup_open = ctx.any_popup_open();
+        let pointer = ctx.input(|input| input.pointer.hover_pos());
+        let pointer_on_panel = ui.rect_contains_pointer(panel);
+        let region = Self::hover_region(panel, None);
+        let pointer_in_region = pointer.map(|pos| region.contains(pos)).unwrap_or(false);
+        let hovering = Self::should_keep_open(popup_open, pointer_on_panel || pointer_in_region);
+        // Log temporaneo per diagnosticare il menu a tendina.
+        if self.target_open {
+            let log_path = crate::api::config_path()
+                .parent()
+                .map(|p| p.join("autohide.log"))
+                .unwrap_or_else(|| std::path::PathBuf::from("autohide.log"));
+            let line = format!(
+                "popup_open={} pointer={:?} panel={:?} region={:?} hovering={} browser_mode={} target_open={}\n",
+                popup_open, pointer, panel, region, hovering, self.browser_mode, self.target_open
+            );
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        }
+        if popup_open {
+            self.popup_grace_until = Some(Instant::now() + Duration::from_millis(1000));
+        }
+        let in_grace = self
+            .popup_grace_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        if self.browser_mode && self.target_open && !hovering && !popup_open && !in_grace {
             self.set_target(false);
         }
-        if ctx.any_popup_open() || ui.rect_contains_pointer(watch) {
+        if popup_open || in_grace || ui.rect_contains_pointer(watch) {
             self.left_at = None;
             self.set_target(true);
+            if in_grace {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         } else if self.target_open {
             match self.left_at {
                 Some(at) if at.elapsed() >= COLLAPSE_AFTER => self.set_target(false),
@@ -6195,6 +6243,17 @@ fn time_part(start: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hover_region_includes_popup_with_margin() {
+        let panel = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 50.0));
+        let popup = Rect::from_min_max(egui::pos2(120.0, 60.0), egui::pos2(220.0, 160.0));
+        let region = Dock::hover_region(panel, Some(popup));
+        assert!(region.contains(egui::pos2(150.0, 100.0)));
+        assert!(Dock::should_keep_open(true, false));
+        assert!(Dock::should_keep_open(false, true));
+        assert!(!Dock::should_keep_open(false, false));
+    }
 
     #[test]
     fn the_default_accent_is_white_with_dark_text() {

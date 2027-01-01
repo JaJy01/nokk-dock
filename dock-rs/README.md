@@ -7,7 +7,7 @@ leggono `dock.json`, interrogano l'API di NOKK e disegnano tutto da sole.
 Il dock ha il proprio repository (`nokk-dock`): qui c'è solo questa versione
 Rust, senza il server NOKK.
 
-**Versione corrente:** 0.5.5 — parità completa impostazioni nel launcher; fix download TinyASR atomico con log
+**Versione corrente:** 0.5.6 — auto-hide tiene conto dei menu a tendina (regione di hover + periodo di grazia + log)
 su Windows: la dock si nasconde quando una finestra copre la sua zona e resta
 visibile sul desktop e quando il mouse è sulla dock.
 
