@@ -167,6 +167,30 @@ fn download_file(url: &str, target: &Path, on_progress: &dyn Fn(u64, u64)) -> Re
     Ok(())
 }
 
+/// Inserisce la soglia dello slider in ogni frase del file keywords, così
+/// il valore del file non sovrascrive la sensibilità scelta dall'utente.
+pub fn inject_sensitivity(json: &str, value: f64) -> String {
+    let mut parsed: serde_json::Value = match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(_) => return json.to_owned(),
+    };
+    let value = serde_json::json!(value);
+    if let Some(keywords) = parsed.get_mut("keywords").and_then(|items| items.as_array_mut()) {
+        for keyword in keywords.iter_mut() {
+            if let Some(object) = keyword.as_object_mut() {
+                object.insert("sensitivity".to_owned(), value.clone());
+            }
+        }
+    } else if let Some(keywords) = parsed.as_array_mut() {
+        for keyword in keywords.iter_mut() {
+            if let Some(object) = keyword.as_object_mut() {
+                object.insert("sensitivity".to_owned(), value.clone());
+            }
+        }
+    }
+    serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_owned())
+}
+
 /// Rileva se la wake word è presente nel WAV usando Phonlet Wake.
 pub fn phonlet_detects(
     model_path: &str,
@@ -189,7 +213,12 @@ pub fn phonlet_detects(
         type FinishFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
         type DeleteFn = unsafe extern "C" fn(*mut c_void);
 
-        let json = read_keywords(keywords_path)?;
+        let raw_json = read_keywords(keywords_path)?;
+        // La soglia dello slider (0..1, 0 = pochi falsi positivi,
+        // 1 = più reattivo) viene imposta su ogni frase, così il valore
+        // del file keywords.json non la sovrascrive.
+        let sensitivity_value = (sensitivity.clamp(1, 10) as f64) / 10.0;
+        let json = inject_sensitivity(&raw_json, sensitivity_value);
         let count = keyword_count_from_json(&json);
         if count <= 0 {
             return Err("File keywords non valido.".to_owned());
@@ -339,5 +368,25 @@ mod tests {
     fn file_name_parses_basename() {
         assert_eq!(file_name(r"C:\data\model.pwake"), "model.pwake");
         assert_eq!(file_name("/tmp/keywords.json"), "keywords.json");
+    }
+
+    #[test]
+    fn inject_sensitivity_overrides_each_keyword() {
+        let input = r#"{ "keywords": [ { "name": "hey nokk", "threshold_loose": -1.0, "threshold_strict": -0.5 }, { "name": "nock", "sensitivity": 0.1 } ] }"#;
+        let output = inject_sensitivity(input, 0.7);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        for keyword in parsed["keywords"].as_array().unwrap() {
+            assert_eq!(keyword["sensitivity"].as_f64().unwrap(), 0.7);
+        }
+        // Anche la forma array nuda viene gestita.
+        let bare = r#"[ { "name": "a" }, { "name": "b" } ]"#;
+        let out = inject_sensitivity(bare, 0.3);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+        for keyword in parsed.as_array().unwrap() {
+            assert_eq!(keyword["sensitivity"].as_f64().unwrap(), 0.3);
+        }
+        // JSON non valido: si restituisce il testo originale.
+        assert_eq!(inject_sensitivity("not json", 0.5), "not json");
     }
 }

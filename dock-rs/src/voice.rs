@@ -34,11 +34,11 @@ pub const DEFAULT_LANGUAGE: &str = "it";
 
 /// Livello minimo (RMS su campioni i16) perché un pezzo di audio conti come voce
 /// con la sensibilità predefinita.
-pub const SPEECH_LEVEL: f32 = 400.0;
+pub const SPEECH_LEVEL: f32 = 500.0;
 /// Sensibilità della wake word: da 1 (bassa) a 10 (alta); 5 e' il valore normale.
 pub const MIN_SENSITIVITY: u8 = 1;
 pub const MAX_SENSITIVITY: u8 = 10;
-pub const DEFAULT_SENSITIVITY: u8 = 5;
+pub const DEFAULT_SENSITIVITY: u8 = 3;
 /// Frase mostrata nelle impostazioni (il riconoscimento accetta anche «nock»).
 pub const DISPLAY_WAKE_PHRASE: &str = "hey nokk";
 /// Silenzio dopo il quale la frase è finita. Non troppo breve: una pausa a

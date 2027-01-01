@@ -529,21 +529,45 @@ fn load_texture(ctx: &egui::Context, path: &str) -> Option<(egui::TextureHandle,
     Some((handle, (width, height)))
 }
 
-/// Legge il testo ad alta voce usando il TTS locale di Windows.
+/// Legge il testo ad alta voce usando il TTS locale di Windows (SAPI).
+/// Nessuna finestra: PowerShell gira nascosto e si chiude dopo la frase.
 fn speak_text(text: &str) {
     if text.trim().is_empty() {
         return;
     }
+    let text = text.to_owned();
     #[cfg(windows)]
     {
-        let safe = text.replace('\'', " ").replace('\n', " ").replace('\r', " ");
-        let command = format!(
-            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak('{}')",
-            safe
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &command])
-            .spawn();
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            // Sceglie una voce italiana migliore (Elsa/Isabella) se presente,
+            // poi regola ritmo e volume. Il testo arriva dalla variabile d'ambiente
+            // per evitare problemi di virgolette nella riga di comando.
+            let script = r#"
+                Add-Type -AssemblyName System.Speech
+                $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+                $preferred = @('Elsa', 'Isabella')
+                $voice = $null
+                foreach ($name in $preferred) {
+                    $match = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name -like "*$name*" } | Select-Object -First 1
+                    if ($match) { $voice = $match.VoiceInfo.Name; break }
+                }
+                if (-not $voice) {
+                    $match = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'it*' } | Select-Object -First 1
+                    if ($match) { $voice = $match.VoiceInfo.Name }
+                }
+                if ($voice) { $s.SelectVoice($voice) }
+                $s.Rate = 1
+                $s.Volume = 100
+                $s.Speak($env:NOKK_TTS_TEXT)
+                $s.Dispose()
+            "#;
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+                .env("NOKK_TTS_TEXT", &text)
+                .creation_flags(0x0800_0000)
+                .status();
+        });
     }
     #[cfg(not(windows))]
     {

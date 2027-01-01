@@ -5571,10 +5571,28 @@ impl eframe::App for Dock {
         // Con un browser in primo piano il pannello si chiude da solo, tranne
         // quando il puntatore è sopra la dock (l'utente la sta usando) o è aperto
         // un menu a tendina o un popup (fanno parte della dock).
-        let popup_open = ctx.any_popup_open();
+        // I menu a tendina (Motore del parlato, wake, microfono) sono finestre
+        // separate gestite da egui: le rileviamo anche quando ctx.any_popup_open()
+        // non le vede, e teniamo la regione di hover aggiornata col loro rettangolo.
+        let mut combo_open = false;
+        let mut popup_rect: Option<Rect> = None;
+        for salt in ["motore-parlato", "motore-wake", "voce-microfono"] {
+            let id = egui::Id::new(salt);
+            if egui::ComboBox::is_open(&ctx, id) {
+                combo_open = true;
+                let popup_id = id.with("popup");
+                if let Some(rect) = ctx.memory(|memory| memory.area_rect(popup_id)) {
+                    popup_rect = Some(match popup_rect {
+                        Some(existing) => existing.union(rect),
+                        None => rect,
+                    });
+                }
+            }
+        }
+        let popup_open = ctx.any_popup_open() || combo_open;
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         let pointer_on_panel = ui.rect_contains_pointer(panel);
-        let region = Self::hover_region(panel, None);
+        let region = Self::hover_region(panel, popup_rect);
         let pointer_in_region = pointer.map(|pos| region.contains(pos)).unwrap_or(false);
         let hovering = Self::should_keep_open(popup_open, pointer_on_panel || pointer_in_region);
         // Log temporaneo per diagnosticare il menu a tendina.
