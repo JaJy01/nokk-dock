@@ -23,17 +23,21 @@ pub const MAIN_SERVER: &str = "https://nokk.dpdns.org";
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Esito della richiesta: `Unreachable` se il server non si raggiunge o non
-/// risponde entro l'attesa iniziale; `Other` se ha risposto con un errore.
+/// risponde entro l'attesa iniziale; `Auth` se la chiave non è accettata;
+/// `Other` se ha risposto con un altro errore.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskError {
     Unreachable(String),
+    Auth(String),
     Other(String),
 }
 
 impl AskError {
     pub fn message(&self) -> String {
         match self {
-            Self::Unreachable(message) | Self::Other(message) => message.clone(),
+            Self::Unreachable(message) | Self::Auth(message) | Self::Other(message) => {
+                message.clone()
+            }
         }
     }
 
@@ -43,11 +47,29 @@ impl AskError {
     }
 }
 
+/// Voce di `nokk.servers`: un indirizzo e, se indicata, la sua chiave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEntry {
+    pub url: String,
+    /// `Some` se la voce è un oggetto con il campo `api_key`.
+    pub api_key: Option<String>,
+}
+
+/// Server pronto all'uso, con la chiave che gli appartiene.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerTarget {
+    pub url: String,
+    pub api_key: String,
+}
+
 /// Impostazioni lette da `dock.json` (sezione `nokk`).
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
     pub base_url: String,
+    /// Chiave del server locale in `base_url` (solo per quel server).
     pub api_key: String,
+    /// Chiave separata per il server principale `MAIN_SERVER`.
+    pub main_api_key: String,
     pub mode: String,
     pub timeout: Duration,
     /// Identificativo della bacheca di gruppo scelta (nokk.board_id).
@@ -56,7 +78,7 @@ pub struct ApiConfig {
     pub board_token: String,
     /// Server NOKK in ordine di priorità (`nokk.servers`). Vuoto: si usa
     /// solo `base_url`.
-    pub servers: Vec<String>,
+    pub servers: Vec<ServerEntry>,
 }
 
 impl Default for ApiConfig {
@@ -64,6 +86,7 @@ impl Default for ApiConfig {
         Self {
             base_url: "http://127.0.0.1:8000".to_owned(),
             api_key: String::new(),
+            main_api_key: String::new(),
             mode: String::new(),
             timeout: Duration::from_secs(240),
             board_id: String::new(),
@@ -73,13 +96,43 @@ impl Default for ApiConfig {
     }
 }
 
-/// Toglie spazi e slash finali, scarta i vuoti e i doppioni mantenendo l'ordine.
-fn dedupe_servers(servers: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut result: Vec<String> = Vec::new();
-    for value in servers {
-        let trimmed = value.trim().trim_end_matches('/');
-        if !trimmed.is_empty() && !result.iter().any(|existing| existing == trimmed) {
-            result.push(trimmed.to_owned());
+fn trim_url(value: &str) -> String {
+    value.trim().trim_end_matches('/').to_owned()
+}
+
+fn parse_server_entries(list: &[Value]) -> Vec<ServerEntry> {
+    let mut result: Vec<ServerEntry> = Vec::new();
+    for item in list {
+        let entry = match item {
+            Value::String(value) => {
+                let url = trim_url(value);
+                (!url.is_empty()).then_some(ServerEntry {
+                    url,
+                    api_key: None,
+                })
+            }
+            Value::Object(map) => {
+                let url = map
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(trim_url)
+                    .unwrap_or_default();
+                if url.is_empty() {
+                    None
+                } else {
+                    let api_key = map
+                        .get("api_key")
+                        .and_then(Value::as_str)
+                        .map(|key| key.trim().to_owned());
+                    Some(ServerEntry { url, api_key })
+                }
+            }
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            if !result.iter().any(|existing| existing.url == entry.url) {
+                result.push(entry);
+            }
         }
     }
     result
@@ -87,36 +140,44 @@ fn dedupe_servers(servers: impl IntoIterator<Item = String>) -> Vec<String> {
 
 /// Senza `nokk.servers`: prima il server principale, poi il server in `base_url`
 /// (di solito quello locale).
-fn default_servers(base_url: &str) -> Vec<String> {
-    dedupe_servers([MAIN_SERVER.to_owned(), base_url.to_owned()])
+fn default_servers(base_url: &str) -> Vec<ServerEntry> {
+    [MAIN_SERVER, base_url]
+        .into_iter()
+        .map(trim_url)
+        .filter(|url| !url.is_empty())
+        .fold(Vec::new(), |mut result, url| {
+            if !result.iter().any(|entry: &ServerEntry| entry.url == url) {
+                result.push(ServerEntry { url, api_key: None });
+            }
+            result
+        })
 }
 
 impl ApiConfig {
-    /// Legge `nokk.base_url`, `nokk.servers`, `nokk.api_key`, `nokk.mode` e
-    /// `nokk.timeout`.
+    /// Legge `nokk.base_url`, `nokk.servers`, `nokk.api_key`, `nokk.main_api_key`,
+    /// `nokk.mode` e `nokk.timeout`.
     pub fn from_value(root: &Value) -> Self {
         let mut config = Self::default();
         let Some(nokk) = root.get("nokk").and_then(Value::as_object) else {
             return config;
         };
         if let Some(value) = nokk.get("base_url").and_then(Value::as_str) {
-            let trimmed = value.trim().trim_end_matches('/');
+            let trimmed = trim_url(value);
             if !trimmed.is_empty() {
-                config.base_url = trimmed.to_owned();
+                config.base_url = trimmed;
             }
-        }
-        if let Some(list) = nokk.get("servers").and_then(Value::as_array) {
-            config.servers = dedupe_servers(
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
-        if config.servers.is_empty() {
-            config.servers = default_servers(&config.base_url);
         }
         if let Some(value) = nokk.get("api_key").and_then(Value::as_str) {
             config.api_key = value.trim().to_owned();
+        }
+        if let Some(value) = nokk.get("main_api_key").and_then(Value::as_str) {
+            config.main_api_key = value.trim().to_owned();
+        }
+        if let Some(list) = nokk.get("servers").and_then(Value::as_array) {
+            config.servers = parse_server_entries(list);
+        }
+        if config.servers.is_empty() {
+            config.servers = default_servers(&config.base_url);
         }
         if let Some(value) = nokk.get("mode").and_then(Value::as_str) {
             config.mode = value.trim().to_owned();
@@ -145,21 +206,56 @@ impl ApiConfig {
         }
     }
 
-    /// Server in ordine di priorità: `nokk.servers`, oppure solo `base_url`
-    /// se la lista non è stata impostata (per esempio nei test o nei file
-    /// vecchi senza sezione `nokk`).
-    pub fn servers_in_order(&self) -> Vec<String> {
-        if !self.servers.is_empty() {
-            dedupe_servers(self.servers.iter().cloned())
-        } else if !self.base_url.trim().is_empty() {
-            vec![self.base_url.trim().trim_end_matches('/').to_owned()]
+    /// Server in ordine di priorità con la rispettiva chiave:
+    /// - una voce oggetto usa la propria `api_key`;
+    /// - una voce stringa del server principale usa `nokk.main_api_key`;
+    /// - una voce stringa di `nokk.base_url` usa `nokk.api_key`;
+    /// - ogni altro server senza chiave propria non è utilizzabile.
+    pub fn servers_in_order(&self) -> Vec<ServerTarget> {
+        let base_url = trim_url(&self.base_url);
+        let entries: Vec<ServerEntry> = if !self.servers.is_empty() {
+            self.servers.clone()
+        } else if !base_url.is_empty() {
+            vec![ServerEntry {
+                url: base_url.clone(),
+                api_key: None,
+            }]
         } else {
             Vec::new()
+        };
+        let mut result: Vec<ServerTarget> = Vec::new();
+        for entry in entries {
+            let url = trim_url(&entry.url);
+            if url.is_empty() || result.iter().any(|existing| existing.url == url) {
+                continue;
+            }
+            let api_key = match &entry.api_key {
+                Some(key) => key.trim().to_owned(),
+                None if url == MAIN_SERVER => self.main_api_key.trim().to_owned(),
+                None if url == base_url => self.api_key.trim().to_owned(),
+                None => String::new(),
+            };
+            result.push(ServerTarget { url, api_key });
         }
+        result
+    }
+
+    pub fn has_any_key(&self) -> bool {
+        !self.api_key.trim().is_empty()
+            || !self.main_api_key.trim().is_empty()
+            || self.servers.iter().any(|entry| {
+                entry
+                    .api_key
+                    .as_deref()
+                    .map(|key| !key.trim().is_empty())
+                    .unwrap_or(false)
+            })
     }
 
     pub fn configured(&self) -> bool {
-        !self.api_key.is_empty() && !self.servers_in_order().is_empty()
+        self.servers_in_order()
+            .iter()
+            .any(|server| !server.api_key.is_empty())
     }
 }
 
@@ -483,7 +579,7 @@ pub(crate) fn ask_ex_with_first_wait(
             "Indica l'indirizzo di NOKK in dock.json.".to_owned(),
         ));
     }
-    if config.api_key.trim().is_empty() {
+    if !config.configured() {
         return Err(AskError::Other(
             "Chiave API mancante: creala in NOKK -> Impostazioni -> API.".to_owned(),
         ));
@@ -502,15 +598,20 @@ pub(crate) fn ask_ex_with_first_wait(
     on_event(AskEvent::Status("NOKK sta pensando…".to_owned()));
     let health_timeout = first_wait.min(HEALTH_TIMEOUT);
     let mut unreachable_error = "NOKK non è raggiungibile: nessun server risponde.".to_owned();
+    let mut auth_error: Option<String> = None;
     for server in servers {
-        if !server_healthy(&server, health_timeout) {
+        // Ogni server usa solo la propria chiave: senza chiave si salta.
+        if server.api_key.is_empty() {
+            continue;
+        }
+        if !server_healthy(&server.url, health_timeout) {
             continue;
         }
         match ask_on_server(
             &first_agent,
             &agent,
-            config,
-            &server,
+            &server.url,
+            &server.api_key,
             &payload,
             timeout,
             on_event,
@@ -521,8 +622,16 @@ pub(crate) fn ask_ex_with_first_wait(
                 // richiesta: si prova il successivo in ordine di priorità.
                 unreachable_error = message;
             }
+            Err(AskError::Auth(message)) => {
+                // La chiave di questo server non è accettata: si prova il
+                // successivo con la sua chiave, senza fermare la richiesta.
+                auth_error = Some(message);
+            }
             Err(error) => return Err(error),
         }
+    }
+    if let Some(message) = auth_error {
+        return Err(AskError::Auth(message));
     }
     Err(AskError::Unreachable(unreachable_error))
 }
@@ -531,21 +640,18 @@ pub(crate) fn ask_ex_with_first_wait(
 fn ask_on_server(
     first_agent: &ureq::Agent,
     agent: &ureq::Agent,
-    config: &ApiConfig,
     server: &str,
+    api_key: &str,
     payload: &Value,
     timeout: Duration,
     on_event: &dyn Fn(AskEvent),
 ) -> Result<String, AskError> {
     let url = format!("{server}{API_PREFIX}/chat");
-    let (status, body) = call(
-        first_agent,
-        "POST",
-        &url,
-        &config.api_key,
-        Some(payload),
-    )
-    .map_err(AskError::Unreachable)?;
+    let (status, body) = call(first_agent, "POST", &url, api_key, Some(payload))
+        .map_err(AskError::Unreachable)?;
+    if status == 401 || status == 403 {
+        return Err(AskError::Auth(error_message(status, &body)));
+    }
     if status >= 400 {
         return Err(AskError::Other(error_message(status, &body)));
     }
@@ -558,13 +664,13 @@ fn ask_on_server(
         };
     };
     let job_id = job_id.trim_matches('"').to_owned();
-    wait_job(agent, config, server, &job_id, timeout, on_event)
+    wait_job(agent, server, api_key, &job_id, timeout, on_event)
 }
 
 fn wait_job(
     agent: &ureq::Agent,
-    config: &ApiConfig,
     server: &str,
+    api_key: &str,
     job_id: &str,
     timeout: Duration,
     on_event: &dyn Fn(AskEvent),
@@ -573,8 +679,11 @@ fn wait_job(
     let mut last_partial = String::new();
     let url = format!("{server}{API_PREFIX}/jobs/{job_id}");
     while Instant::now() < deadline {
-        let (status, body) = call(agent, "GET", &url, &config.api_key, None)
+        let (status, body) = call(agent, "GET", &url, api_key, None)
             .map_err(AskError::Unreachable)?;
+        if status == 401 || status == 403 {
+            return Err(AskError::Auth(error_message(status, &body)));
+        }
         if status >= 400 {
             return Err(AskError::Other(error_message(status, &body)));
         }
@@ -918,6 +1027,13 @@ mod tests {
         assert!(error.is_unreachable(), "{error:?}");
     }
 
+    fn endpoint(url: &str, key: &str) -> ServerEntry {
+        ServerEntry {
+            url: url.to_owned(),
+            api_key: Some(key.to_owned()),
+        }
+    }
+
     #[test]
     fn servers_use_main_then_configured_base_url() {
         let root: Value = serde_json::from_str(
@@ -927,7 +1043,29 @@ mod tests {
         let config = ApiConfig::from_value(&root);
         assert_eq!(
             config.servers,
-            vec![MAIN_SERVER.to_owned(), "http://127.0.0.1:8000".to_owned()]
+            vec![
+                ServerEntry {
+                    url: MAIN_SERVER.to_owned(),
+                    api_key: None
+                },
+                ServerEntry {
+                    url: "http://127.0.0.1:8000".to_owned(),
+                    api_key: None
+                }
+            ]
+        );
+        assert_eq!(
+            config.servers_in_order(),
+            vec![
+                ServerTarget {
+                    url: MAIN_SERVER.to_owned(),
+                    api_key: String::new()
+                },
+                ServerTarget {
+                    url: "http://127.0.0.1:8000".to_owned(),
+                    api_key: "k".to_owned()
+                }
+            ]
         );
     }
 
@@ -941,8 +1079,14 @@ mod tests {
         assert_eq!(
             config.servers,
             vec![
-                "https://nokk.dpdns.org".to_owned(),
-                "http://127.0.0.1:8000".to_owned()
+                ServerEntry {
+                    url: "https://nokk.dpdns.org".to_owned(),
+                    api_key: None
+                },
+                ServerEntry {
+                    url: "http://127.0.0.1:8000".to_owned(),
+                    api_key: None
+                }
             ]
         );
     }
@@ -952,8 +1096,10 @@ mod tests {
         let (main, _main_requests) = serve(vec![(200, r#"{"reply":"Dal principale."}"#)]);
         let (local, local_requests) = serve(vec![(200, r#"{"reply":"Dal locale."}"#)]);
         let config = ApiConfig {
-            servers: vec![main, local],
-            api_key: "nokk_test".to_owned(),
+            servers: vec![endpoint(&main, "nokk_main"), endpoint(&local, "nokk_local")],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: "nokk_main".to_owned(),
             ..ApiConfig::default()
         };
         let reply = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
@@ -964,14 +1110,19 @@ mod tests {
     #[test]
     fn unreachable_main_uses_the_local_server() {
         let (local, local_requests) = serve(vec![(200, r#"{"reply":"Dal locale."}"#)]);
+        let main = closed_base();
         let config = ApiConfig {
-            servers: vec![closed_base(), local],
-            api_key: "nokk_test".to_owned(),
+            servers: vec![endpoint(&main, "nokk_main"), endpoint(&local, "nokk_local")],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: "nokk_main".to_owned(),
             ..ApiConfig::default()
         };
         let reply = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
         assert_eq!(reply, "Dal locale.");
-        assert!(local_requests.recv().unwrap().starts_with("POST /api/v1/chat "));
+        let request = local_requests.recv().unwrap();
+        assert!(request.starts_with("POST /api/v1/chat "));
+        assert!(request.to_ascii_lowercase().contains("x-api-key: nokk_local"));
     }
 
     #[test]
@@ -980,8 +1131,10 @@ mod tests {
         let (main, main_requests) = serve_switchable(healthy.clone(), "Principale di nuovo.");
         let (local, local_requests) = serve(vec![(200, r#"{"reply":"Locale."}"#)]);
         let config = ApiConfig {
-            servers: vec![main, local],
-            api_key: "nokk_test".to_owned(),
+            servers: vec![endpoint(&main, "nokk_main"), endpoint(&local, "nokk_local")],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: "nokk_main".to_owned(),
             ..ApiConfig::default()
         };
         let first = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
@@ -990,7 +1143,9 @@ mod tests {
         healthy.store(true, std::sync::atomic::Ordering::Relaxed);
         let second = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
         assert_eq!(second, "Principale di nuovo.");
-        assert!(main_requests.recv().unwrap().starts_with("POST /api/v1/chat "));
+        let request = main_requests.recv().unwrap();
+        assert!(request.starts_with("POST /api/v1/chat "));
+        assert!(request.to_ascii_lowercase().contains("x-api-key: nokk_main"));
     }
 
     #[test]
@@ -998,8 +1153,10 @@ mod tests {
         let (main, _main_requests) = serve(vec![(503, r#"{"error":"provider giu"}"#)]);
         let (local, local_requests) = serve(vec![(200, r#"{"reply":"Locale."}"#)]);
         let config = ApiConfig {
-            servers: vec![main, local],
-            api_key: "nokk_test".to_owned(),
+            servers: vec![endpoint(&main, "nokk_main"), endpoint(&local, "nokk_local")],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: "nokk_main".to_owned(),
             ..ApiConfig::default()
         };
         let error = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap_err();
@@ -1010,13 +1167,154 @@ mod tests {
 
     #[test]
     fn all_servers_down_is_unreachable_for_the_fallback() {
+        let first = closed_base();
+        let second = closed_base();
         let config = ApiConfig {
-            servers: vec![closed_base(), closed_base()],
+            servers: vec![endpoint(&first, "nokk_a"), endpoint(&second, "nokk_b")],
             api_key: "nokk_test".to_owned(),
             ..ApiConfig::default()
         };
         let error = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap_err();
         assert!(error.is_unreachable(), "{error:?}");
+    }
+
+    #[test]
+    fn main_key_and_local_key_are_resolved_separately() {
+        let root: Value = serde_json::from_str(
+            r#"{"nokk":{"base_url":"http://127.0.0.1:8000","api_key":"nokk_local","main_api_key":"nokk_main"}}"#,
+        )
+        .unwrap();
+        let config = ApiConfig::from_value(&root);
+        assert_eq!(
+            config.servers_in_order(),
+            vec![
+                ServerTarget {
+                    url: MAIN_SERVER.to_owned(),
+                    api_key: "nokk_main".to_owned()
+                },
+                ServerTarget {
+                    url: "http://127.0.0.1:8000".to_owned(),
+                    api_key: "nokk_local".to_owned()
+                }
+            ]
+        );
+        assert!(config.configured());
+    }
+
+    #[test]
+    fn each_server_receives_its_own_key() {
+        let (main, main_requests) = serve(vec![(200, r#"{"reply":"Principale."}"#)]);
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![endpoint(&main, "nokk_main"), endpoint(&local, "nokk_local")],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: "nokk_main".to_owned(),
+            ..ApiConfig::default()
+        };
+        ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        let request = main_requests.try_recv().unwrap();
+        assert!(
+            request.to_ascii_lowercase().contains("x-api-key: nokk_main"),
+            "{request}"
+        );
+        assert!(!request.contains("nokk_local"), "{request}");
+        assert!(local_requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn object_server_uses_its_own_key_not_the_local_one() {
+        let (other, other_requests) = serve(vec![(200, r#"{"reply":"Altro server."}"#)]);
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Locale."}"#)]);
+        let root: Value = serde_json::from_str(&format!(
+            r#"{{"nokk":{{"base_url":"{}","api_key":"nokk_local","servers":[{{"url":"{}","api_key":"nokk_other"}}]}}}}"#,
+            local, other
+        ))
+        .unwrap();
+        let config = ApiConfig::from_value(&root);
+        let reply = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(reply, "Altro server.");
+        let request = other_requests.try_recv().unwrap();
+        assert!(
+            request.to_ascii_lowercase().contains("x-api-key: nokk_other"),
+            "{request}"
+        );
+        assert!(!request.contains("nokk_local"), "{request}");
+        assert!(local_requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn missing_main_key_skips_the_main_server() {
+        let (main, main_requests) = serve(vec![(200, r#"{"reply":"Non deve rispondere."}"#)]);
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Dal locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![
+                ServerEntry {
+                    url: main.clone(),
+                    api_key: None,
+                },
+                ServerEntry {
+                    url: local.clone(),
+                    api_key: None,
+                },
+            ],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: String::new(),
+            ..ApiConfig::default()
+        };
+        let reply = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(reply, "Dal locale.");
+        let request = local_requests.try_recv().unwrap();
+        assert!(
+            request.to_ascii_lowercase().contains("x-api-key: nokk_local"),
+            "{request}"
+        );
+        assert!(main_requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn unauthorized_main_falls_back_to_the_local_server() {
+        let (main, main_requests) = serve(vec![(401, r#"{"error":"Chiave API mancante o non valida."}"#)]);
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Dal locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![endpoint(&main, "nokk_main"), endpoint(&local, "nokk_local")],
+            base_url: local.clone(),
+            api_key: "nokk_local".to_owned(),
+            main_api_key: "nokk_main".to_owned(),
+            ..ApiConfig::default()
+        };
+        let reply = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(reply, "Dal locale.");
+        let main_request = main_requests.try_recv().unwrap();
+        assert!(
+            main_request.to_ascii_lowercase().contains("x-api-key: nokk_main"),
+            "{main_request}"
+        );
+        assert!(!main_request.contains("nokk_local"), "{main_request}");
+        let local_request = local_requests.try_recv().unwrap();
+        assert!(
+            local_request.to_ascii_lowercase().contains("x-api-key: nokk_local"),
+            "{local_request}"
+        );
+        assert!(!local_request.contains("nokk_main"), "{local_request}");
+    }
+
+    #[test]
+    fn no_key_for_any_server_is_reported() {
+        let (main, _main_requests) = serve(vec![(200, r#"{"reply":"no"}"#)]);
+        let config = ApiConfig {
+            servers: vec![ServerEntry {
+                url: main,
+                api_key: None,
+            }],
+            base_url: String::new(),
+            api_key: "nokk_local".to_owned(),
+            ..ApiConfig::default()
+        };
+        assert!(!config.configured());
+        let error = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap_err();
+        assert!(error.message().contains("Chiave API mancante"), "{error:?}");
     }
 
     #[test]
