@@ -4075,6 +4075,12 @@ impl Dock {
                     if let Some(error) = crate::speech::last_tinyasr_error() {
                         ui.label(RichText::new(format!("Errore TinyASR: {error}")).size(9.0).color(palette.muted));
                     }
+                    if let Some(info) = crate::speech::last_tinyasr_download_info() {
+                        ui.label(RichText::new(format!("Download: {info}")).size(8.5).color(palette.muted));
+                    }
+                    if let Some(error) = crate::speech::last_tinyasr_download_error() {
+                        ui.label(RichText::new(format!("Errore download: {error}")).size(8.5).color(palette.muted));
+                    }
                 }
 
                 // Motore della wake word (opzionale): Phonlet Wake.

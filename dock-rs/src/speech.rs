@@ -11,6 +11,8 @@ use std::io::Read;
 use std::sync::Mutex;
 
 static LAST_TINYASR_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static LAST_TINYASR_DOWNLOAD_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static LAST_TINYASR_DOWNLOAD_INFO: Mutex<Option<String>> = Mutex::new(None);
 
 /// Ultimo errore della trascrizione TinyASR, per mostrarlo nelle impostazioni.
 pub fn set_last_tinyasr_error(message: Option<String>) {
@@ -22,6 +24,28 @@ pub fn set_last_tinyasr_error(message: Option<String>) {
 /// Legge l'ultimo errore della trascrizione TinyASR.
 pub fn last_tinyasr_error() -> Option<String> {
     LAST_TINYASR_ERROR.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Ultimo errore del download TinyASR.
+pub fn set_last_tinyasr_download_error(message: Option<String>) {
+    if let Ok(mut guard) = LAST_TINYASR_DOWNLOAD_ERROR.lock() {
+        *guard = message;
+    }
+}
+
+pub fn last_tinyasr_download_error() -> Option<String> {
+    LAST_TINYASR_DOWNLOAD_ERROR.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Ultimo stato/info del download TinyASR (URL, byte).
+pub fn set_last_tinyasr_download_info(message: Option<String>) {
+    if let Ok(mut guard) = LAST_TINYASR_DOWNLOAD_INFO.lock() {
+        *guard = message;
+    }
+}
+
+pub fn last_tinyasr_download_info() -> Option<String> {
+    LAST_TINYASR_DOWNLOAD_INFO.lock().ok().and_then(|guard| guard.clone())
 }
 
 /// Nome del pacchetto italiano di TinyASR (inglese, spagnolo, italiano, portoghese).
@@ -68,15 +92,29 @@ fn file_nonempty(path: &Path) -> bool {
 }
 
 /// Scarica e decomprime un file `.gz` in `target`, segnalando l'avanzamento.
+/// Scrive su file temporaneo e rinomina solo a download completo; logga
+/// URL, byte scaricati ed errori in `last_tinyasr_download_*`.
 pub fn download_gz(url: &str, target: &Path, on_progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    set_last_tinyasr_download_error(None);
+    set_last_tinyasr_download_info(Some(format!("URL: {url}")));
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .build()
         .new_agent();
-    let response = agent.get(url).call().map_err(|error| format!("Download non riuscito: {error}"))?;
-    if response.status().as_u16() >= 400 {
-        return Err(format!("Download non riuscito (HTTP {}).", response.status().as_u16()));
+    let response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            let message = format!("Download non riuscito: {error}");
+            set_last_tinyasr_download_error(Some(message.clone()));
+            return Err(message);
+        }
+    };
+    let status = response.status().as_u16();
+    if status >= 400 {
+        let message = format!("Download non riuscito (HTTP {status}).");
+        set_last_tinyasr_download_error(Some(message.clone()));
+        return Err(message);
     }
     let total = response
         .headers()
@@ -89,22 +127,76 @@ pub fn download_gz(url: &str, target: &Path, on_progress: &dyn Fn(u64, u64)) -> 
     let mut buffer = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
     loop {
-        let read = reader.read(&mut buffer).map_err(|error| format!("Download non riuscito: {error}"))?;
-        if read == 0 {
-            break;
-        }
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) => {
+                let message = format!("Download non riuscito: {error}");
+                set_last_tinyasr_download_error(Some(message.clone()));
+                return Err(message);
+            }
+        };
         compressed.extend_from_slice(&buffer[..read]);
         downloaded += read as u64;
+        set_last_tinyasr_download_info(Some(format!("URL: {url} · byte: {downloaded}/{total}")));
         on_progress(downloaded, total);
+    }
+    if downloaded == 0 {
+        let message = "Download non riuscito: nessun byte ricevuto.".to_owned();
+        set_last_tinyasr_download_error(Some(message.clone()));
+        return Err(message);
     }
     let mut decoder = GzDecoder::new(compressed.as_slice());
     let mut decompressed = Vec::new();
-    decoder.read_to_end(&mut decompressed).map_err(|error| format!("File scaricato non valido: {error}"))?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("Cartella non creabile: {error}"))?;
+    if let Err(error) = decoder.read_to_end(&mut decompressed) {
+        let message = format!("File scaricato non valido: {error}");
+        set_last_tinyasr_download_error(Some(message.clone()));
+        return Err(message);
     }
-    fs::write(target, &decompressed).map_err(|error| format!("Salvataggio non riuscito: {error}"))?;
+    if decompressed.is_empty() {
+        let message = "File scaricato non valido: contenuto vuoto.".to_owned();
+        set_last_tinyasr_download_error(Some(message.clone()));
+        return Err(message);
+    }
+    if let Some(parent) = target.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            let message = format!("Cartella non creabile: {error}");
+            set_last_tinyasr_download_error(Some(message.clone()));
+            return Err(message);
+        }
+    }
+    // Scrittura atomica: file temporaneo, poi rename solo a download completo.
+    let tmp = target.with_extension("tmp");
+    if let Err(error) = fs::write(&tmp, &decompressed) {
+        let message = format!("Salvataggio non riuscito: {error}");
+        set_last_tinyasr_download_error(Some(message.clone()));
+        return Err(message);
+    }
+    if let Err(error) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        let message = format!("Salvataggio non riuscito: {error}");
+        set_last_tinyasr_download_error(Some(message.clone()));
+        return Err(message);
+    }
+    set_last_tinyasr_download_info(Some(format!("URL: {url} · byte: {downloaded}/{total} · pronto")));
     on_progress(downloaded, total.max(downloaded));
+    Ok(())
+}
+
+/// Scrive i file del modello in modo atomico e verificabile (usato dai test).
+pub fn write_tinyasr_files(dir: &Path, model_bytes: &[u8], vad_bytes: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|error| format!("Cartella non creabile: {error}"))?;
+    if model_bytes.is_empty() || vad_bytes.is_empty() {
+        return Err("File vuoto.".to_owned());
+    }
+    let model_target = tinyasr_model_path(dir);
+    let vad_target = tinyasr_vad_path(dir);
+    let tmp_model = model_target.with_extension("tmp");
+    let tmp_vad = vad_target.with_extension("tmp");
+    fs::write(&tmp_model, model_bytes).map_err(|e| format!("Salvataggio non riuscito: {e}"))?;
+    fs::write(&tmp_vad, vad_bytes).map_err(|e| format!("Salvataggio non riuscito: {e}"))?;
+    fs::rename(&tmp_model, &model_target).map_err(|e| format!("Salvataggio non riuscito: {e}"))?;
+    fs::rename(&tmp_vad, &vad_target).map_err(|e| format!("Salvataggio non riuscito: {e}"))?;
     Ok(())
 }
 
@@ -217,6 +309,26 @@ mod tests {
             speech_engine_from(&serde_json::json!({ "voice": { "speech_engine": "sconosciuto" } })),
             "default"
         );
+    }
+
+    #[test]
+    fn completed_download_is_recognized() {
+        let dir = std::env::temp_dir().join("nokk-tinyasr-complete");
+        let _ = std::fs::remove_dir_all(&dir);
+        write_tinyasr_files(&dir, b"model", b"vad").unwrap();
+        assert!(tinyasr_ready(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_download_leaves_no_valid_file() {
+        let dir = std::env::temp_dir().join("nokk-tinyasr-interrupted");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // File temporaneo incompleto: non deve essere riconosciuto.
+        std::fs::write(dir.join("en-es-it-pt.tzf.tmp"), b"partial").unwrap();
+        assert!(!tinyasr_ready(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
