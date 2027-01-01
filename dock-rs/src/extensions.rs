@@ -32,6 +32,8 @@ pub const README: &str = include_str!("../extensions/README.md");
 pub struct ExtensionsConfig {
     /// Id (nomi delle cartelle) delle estensioni disabilitate.
     pub disabled: Vec<String>,
+    /// Id delle estensioni che NOKK non può usare come strumenti.
+    pub nokk_disabled: Vec<String>,
     /// Secondi massimi di attesa per uno script (1–120).
     pub timeout: u64,
 }
@@ -40,6 +42,7 @@ impl Default for ExtensionsConfig {
     fn default() -> Self {
         Self {
             disabled: Vec::new(),
+            nokk_disabled: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -63,12 +66,27 @@ impl ExtensionsConfig {
             .unwrap_or_default();
         disabled.sort();
         disabled.dedup();
+        let mut nokk_disabled: Vec<String> = section
+            .and_then(|value| value.get("nokk_disabled"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        nokk_disabled.sort();
+        nokk_disabled.dedup();
         let timeout = section
             .and_then(|value| value.get("timeout"))
             .and_then(Value::as_u64)
             .map(|value| value.clamp(MIN_TIMEOUT, MAX_TIMEOUT))
             .unwrap_or(DEFAULT_TIMEOUT);
-        Self { disabled, timeout }
+        Self { disabled, nokk_disabled, timeout }
     }
 
     pub fn from_file(path: &Path) -> Self {
@@ -83,6 +101,10 @@ impl ExtensionsConfig {
 
     pub fn enabled(&self, id: &str) -> bool {
         !self.disabled.iter().any(|entry| entry.eq_ignore_ascii_case(id))
+    }
+
+    pub fn nokk_enabled(&self, id: &str) -> bool {
+        !self.nokk_disabled.iter().any(|entry| entry.eq_ignore_ascii_case(id))
     }
 }
 
@@ -114,6 +136,23 @@ pub fn set_disabled(root: &mut Value, id: &str, enabled: bool) {
         config.disabled.sort();
     }
     root[SECTION]["disabled"] = json!(config.disabled);
+}
+
+/// Segna un'estensione come usabile o non usabile da NOKK in `dock.json`.
+pub fn set_nokk_disabled(root: &mut Value, id: &str, enabled: bool) {
+    if !root.is_object() {
+        *root = json!({});
+    }
+    if !root.get(SECTION).is_some_and(Value::is_object) {
+        root[SECTION] = json!({});
+    }
+    let mut config = ExtensionsConfig::from_root(root);
+    config.nokk_disabled.retain(|entry| !entry.eq_ignore_ascii_case(id));
+    if !enabled {
+        config.nokk_disabled.push(id.to_owned());
+        config.nokk_disabled.sort();
+    }
+    root[SECTION]["nokk_disabled"] = json!(config.nokk_disabled);
 }
 
 /// Crea la cartella delle estensioni e ci lascia il README con le istruzioni.
@@ -1043,11 +1082,20 @@ pub struct NokkTool {
 
 /// Elenca i comandi delle estensioni come strumenti per NOKK.
 pub fn nokk_tools(extensions: &[Extension]) -> Vec<NokkTool> {
+    nokk_tools_with_config(extensions, &ExtensionsConfig::default())
+}
+
+/// Come `nokk_tools`, ma rispetta gli interruttori «NOKK può usarla».
+pub fn nokk_tools_with_config(
+    extensions: &[Extension],
+    config: &ExtensionsConfig,
+) -> Vec<NokkTool> {
     let mut tools = Vec::new();
     for extension in extensions {
         let callable = extension.error.is_none()
             && extension.script.is_some()
             && !extension.manifest.commands.is_empty();
+        let nokk_enabled = extension.enabled && config.nokk_enabled(&extension.id);
         for command in &extension.manifest.commands {
             tools.push(NokkTool {
                 extension_id: extension.id.clone(),
@@ -1060,7 +1108,7 @@ pub fn nokk_tools(extensions: &[Extension]) -> Vec<NokkTool> {
                 command_title: command.title.clone(),
                 description: command.description.clone(),
                 keywords: command.keywords.clone(),
-                enabled: extension.enabled,
+                enabled: nokk_enabled,
                 callable,
             });
         }
@@ -1099,6 +1147,49 @@ pub fn nokk_tool_score(query: &str, tool: &NokkTool) -> f64 {
         }
     }
     score
+}
+
+/// Esegue davvero lo strumento NOKK scelto e restituisce il testo da mostrare.
+pub fn run_nokk_tool(
+    tool: &NokkTool,
+    extension: &Extension,
+    query: &str,
+    timeout: u64,
+    platform: Platform,
+) -> Result<String, String> {
+    let script = extension
+        .script
+        .as_ref()
+        .ok_or_else(|| "L'estensione non ha uno script eseguibile.".to_owned())?;
+    let output = run_extension(
+        script,
+        &extension.dir,
+        &tool.command,
+        query,
+        Duration::from_secs(timeout.clamp(MIN_TIMEOUT, MAX_TIMEOUT)),
+        platform,
+    );
+    match interpret_output(&output, timeout) {
+        ExtensionOutput::Text(text) => Ok(if text.is_empty() {
+            "Completato.".to_owned()
+        } else {
+            text
+        }),
+        ExtensionOutput::List(items) => {
+            let lines: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    if item.subtitle.is_empty() {
+                        item.title.clone()
+                    } else {
+                        format!("{} — {}", item.title, item.subtitle)
+                    }
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        ExtensionOutput::Error(error) => Err(error),
+    }
 }
 
 /// Sceglie lo strumento NOKK più adatto alla richiesta. Restituisce `None`
@@ -1560,6 +1651,58 @@ mod tests {
         disabled[0].enabled = false;
         assert!(select_nokk_tool("tira un dado", &disabled).is_none() ||
             select_nokk_tool("tira un dado", &disabled).map(|t| t.extension_id) != Some("dado".to_owned()));
+    }
+
+    #[test]
+    fn nokk_disabled_toggle_excludes_extension() {
+        let dir = temp_dir("nokk-toggle");
+        let ext_dir = dir.join("ext");
+        write_extension(
+            &ext_dir,
+            "dado",
+            r#"{"title": "Dado", "commands": [{"name": "roll", "title": "Tira un dado", "keywords": ["dado"]}]}"#,
+            Some(("dado.ps1", "echo 4")),
+        );
+        let extensions = discover_extensions(&ext_dir, &[]);
+        let mut root = serde_json::json!({});
+        set_nokk_disabled(&mut root, "dado", false);
+        let config = ExtensionsConfig::from_root(&root);
+        let tools = nokk_tools_with_config(&extensions, &config);
+        assert!(tools.iter().all(|tool| !tool.enabled));
+        set_nokk_disabled(&mut root, "dado", true);
+        let config = ExtensionsConfig::from_root(&root);
+        let tools = nokk_tools_with_config(&extensions, &config);
+        assert!(tools.iter().all(|tool| tool.enabled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn nokk_tool_runs_and_returns_result() {
+        let dir = temp_dir("nokk-run");
+        let ext_dir = dir.join("ext");
+        let folder = write_extension(
+            &ext_dir,
+            "dado",
+            r#"{"title": "Dado", "commands": [{"name": "roll", "title": "Tira un dado", "keywords": ["dado"]}]}"#,
+            Some(("dado.py", "print(6)")),
+        );
+        let extensions = discover_extensions(&ext_dir, &[]);
+        let extension = &extensions[0];
+        let tool = NokkTool {
+            extension_id: extension.id.clone(),
+            extension_title: extension.manifest.title.clone(),
+            command: "roll".to_owned(),
+            command_title: "Tira un dado".to_owned(),
+            description: String::new(),
+            keywords: vec!["dado".to_owned()],
+            enabled: true,
+            callable: true,
+        };
+        let result = run_nokk_tool(&tool, extension, "tira un dado", 15, Platform::Linux).unwrap();
+        assert_eq!(result.trim(), "6");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = folder;
     }
 
     #[test]

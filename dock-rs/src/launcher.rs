@@ -1423,6 +1423,8 @@ pub enum CmdAction {
     TasksOpen,
     /// Apre le impostazioni della dock (menu Impostazioni del launcher).
     DockSettings,
+    /// Esegue lo strumento NOKK scelto per la query.
+    NokkToolRun { query: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3270,6 +3272,32 @@ pub fn execute_action(action: &CmdAction, confirmed: bool, config_path: &Path) -
             let _ = write_config(config_path, &root);
             ExecOutcome::Close
         }
+        CmdAction::NokkToolRun { query } => {
+            let root = read_config(config_path);
+            let config = crate::extensions::ExtensionsConfig::from_root(&root);
+            let ext_dir = crate::extensions::extensions_dir(config_path);
+            let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+            let tools = crate::extensions::nokk_tools_with_config(&extensions, &config);
+            match crate::extensions::select_nokk_tool(&query, &tools) {
+                Some(tool) => {
+                    let extension = extensions.iter().find(|ext| ext.id == tool.extension_id).cloned();
+                    match extension {
+                        Some(ext) => match crate::extensions::run_nokk_tool(
+                            &tool,
+                            &ext,
+                            &query,
+                            config.timeout,
+                            current_platform(),
+                        ) {
+                            Ok(result) => ExecOutcome::Stay(format!("{}: {}", tool.command_title, result)),
+                            Err(error) => ExecOutcome::Stay(format!("Errore: {error}")),
+                        },
+                        None => ExecOutcome::Stay("Estensione non trovata.".to_owned()),
+                    }
+                }
+                None => ExecOutcome::Stay("Nessuno strumento adatto.".to_owned()),
+            }
+        }
         CmdAction::CalendarCreate { title, date, time } => {
             let path = config_path.with_file_name("calendar.create");
             let payload = serde_json::json!({
@@ -3585,6 +3613,34 @@ impl LauncherApp {
             &self.extensions,
             &self.reminders,
         );
+        // Strumento NOKK adatto alla query corrente.
+        if !self.query.trim().is_empty() {
+            let config = crate::extensions::ExtensionsConfig::from_root(&self.root);
+            let ext_dir = crate::extensions::extensions_dir(&self.config_path);
+            let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+            let tools = crate::extensions::nokk_tools_with_config(&extensions, &config);
+            if let Some(tool) = crate::extensions::select_nokk_tool(&self.query, &tools) {
+                self.results.push(ResultItem {
+                    id: "nokk-tool-run".to_owned(),
+                    title: format!("Esegui: {}", tool.command_title),
+                    subtitle: format!("Estensione {}", tool.extension_title),
+                    icon: "EX".to_owned(),
+                    category: "NOKK".to_owned(),
+                    keywords: tool.keywords.clone(),
+                    action: CmdAction::NokkToolRun { query: self.query.clone() },
+                    secondary: Vec::new(),
+                    copy: None,
+                    folder: None,
+                    admin: None,
+                    needs_confirm: false,
+                    title_hits: Vec::new(),
+                    subtitle_hits: Vec::new(),
+                    score: 100.0,
+                    order: 0,
+                    recent: None,
+                });
+            }
+        }
         // Pallino sulla voce «Novità» quando c'è una versione nuova.
         if let Some(item) = self.results.iter_mut().find(|item| item.id == "news") {
             let status = crate::news::update_status(&self.news, crate::news::CURRENT_VERSION);
@@ -3847,6 +3903,158 @@ impl LauncherApp {
         self.notice = None;
         self.notice_warn = false;
         ctx.request_repaint();
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        let already = self
+            .ext_view
+            .as_ref()
+            .is_some_and(|view| view.extension_id == "settings");
+        if !already {
+            self.ext_stack.push(ExtensionStackEntry {
+                view: self.ext_view.clone(),
+                query: self.query.clone(),
+                results: self.results.clone(),
+                selected: self.selected,
+            });
+            self.ext_view = Some(ExtensionView {
+                title: "Impostazioni".to_owned(),
+                extension_id: "settings".to_owned(),
+                command: "settings".to_owned(),
+            });
+            self.pending_confirm = None;
+        }
+        ctx.request_repaint();
+    }
+
+    fn render_settings_view(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, body: egui::Rect) {
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body_ui.set_clip_rect(body);
+        egui::ScrollArea::vertical()
+            .id_salt("launcher-settings")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Impostazioni").size(16.0).strong());
+                ui.add_space(8.0);
+
+                // Voce
+                ui.label(egui::RichText::new("Voce").size(12.0).strong());
+                let mut voice_engine = self
+                    .root
+                    .get("voice")
+                    .and_then(|v| v.get("engine"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_owned();
+                egui::ComboBox::from_label("Motore")
+                    .selected_text(voice_engine.clone())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut voice_engine, "none".to_owned(), "Predefinito");
+                        ui.selectable_value(&mut voice_engine, "tinyasr".to_owned(), "TinyASR");
+                        ui.selectable_value(&mut voice_engine, "phonlet".to_owned(), "Phonlet Wake");
+                    });
+                if !self.root.is_object() { self.root = serde_json::json!({}); }
+                if !self.root.get("voice").is_some_and(serde_json::Value::is_object) { self.root["voice"] = serde_json::json!({}); }
+                self.root["voice"]["engine"] = serde_json::json!(voice_engine);
+                let mut phonlet_phrase = self
+                    .root
+                    .get("voice")
+                    .and_then(|v| v.get("phonlet_phrase"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hey nokk")
+                    .to_owned();
+                ui.text_edit_singleline(&mut phonlet_phrase);
+                self.root["voice"]["phonlet_phrase"] = serde_json::json!(phonlet_phrase);
+                if let Some(err) = self.root.get("voice").and_then(|v| v.get("tinyasr_error")).and_then(|v| v.as_str()) {
+                    if !err.is_empty() {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), format!("Errore TinyASR: {err}"));
+                    }
+                }
+                ui.add_space(8.0);
+
+                // Tema
+                ui.label(egui::RichText::new("Tema").size(12.0).strong());
+                let mut theme = self
+                    .root
+                    .get("ui")
+                    .and_then(|v| v.get("theme"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dark")
+                    .to_owned();
+                egui::ComboBox::from_label("Tema")
+                    .selected_text(theme.clone())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut theme, "dark".to_owned(), "Scuro");
+                        ui.selectable_value(&mut theme, "light".to_owned(), "Chiaro");
+                    });
+                if !self.root.get("ui").is_some_and(serde_json::Value::is_object) { self.root["ui"] = serde_json::json!({}); }
+                self.root["ui"]["theme"] = serde_json::json!(theme);
+                ui.add_space(8.0);
+
+                // Server
+                ui.label(egui::RichText::new("Server").size(12.0).strong());
+                let mut server_url = self
+                    .root
+                    .get("server")
+                    .and_then(|v| v.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                ui.text_edit_singleline(&mut server_url);
+                if !self.root.get("server").is_some_and(serde_json::Value::is_object) { self.root["server"] = serde_json::json!({}); }
+                self.root["server"]["url"] = serde_json::json!(server_url);
+                ui.add_space(8.0);
+
+                // Auto-hide
+                ui.label(egui::RichText::new("Comportamento").size(12.0).strong());
+                let mut auto_hide = self
+                    .root
+                    .get("ui")
+                    .and_then(|v| v.get("auto_hide"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                ui.checkbox(&mut auto_hide, "Nascondi automaticamente la dock");
+                self.root["ui"]["auto_hide"] = serde_json::json!(auto_hide);
+                ui.add_space(8.0);
+
+                // Estensioni
+                ui.label(egui::RichText::new("Estensioni").size(12.0).strong());
+                let ext_dir = crate::extensions::extensions_dir(&self.config_path);
+                let config = crate::extensions::ExtensionsConfig::from_root(&self.root);
+                let extensions = crate::extensions::discover_extensions(&ext_dir, &config.disabled);
+                let mut timeout = config.timeout;
+                ui.add(egui::Slider::new(&mut timeout, 1..=120).text("Timeout (s)"));
+                if !self.root.get("extensions").is_some_and(serde_json::Value::is_object) { self.root["extensions"] = serde_json::json!({}); }
+                self.root["extensions"]["timeout"] = serde_json::json!(timeout);
+                for ext in &extensions {
+                    ui.horizontal(|ui| {
+                        ui.label(&ext.manifest.title);
+                        let mut enabled = ext.enabled;
+                        if ui.checkbox(&mut enabled, "Attiva").changed() {
+                            crate::extensions::set_disabled(&mut self.root, &ext.id, enabled);
+                        }
+                        let mut nokk = config.nokk_enabled(&ext.id);
+                        if ui.checkbox(&mut nokk, "NOKK può usarla").changed() {
+                            crate::extensions::set_nokk_disabled(&mut self.root, &ext.id, nokk);
+                        }
+                    });
+                    if let Some(err) = &ext.error {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                    }
+                }
+                ui.add_space(8.0);
+
+                // Aggiornamenti
+                ui.label(egui::RichText::new("Aggiornamenti").size(12.0).strong());
+                ui.label(format!("Versione {}", env!("CARGO_PKG_VERSION")));
+
+                let _ = crate::launcher::write_config(&self.config_path, &self.root);
+            });
     }
 
     /// Apre l'elenco «Novità»: mostra subito la cache e aggiorna da GitHub se
@@ -4902,6 +5110,10 @@ impl LauncherApp {
             self.open_tasks(ctx);
             return;
         }
+        if item.id == "impostazioni" {
+            self.open_settings(ctx);
+            return;
+        }
         if item.id == "news" {
             self.open_news(ctx, false);
             return;
@@ -5514,6 +5726,8 @@ impl LauncherApp {
             self.render_calendar_view(ui, ctx, body);
         } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "tasks") {
             self.render_tasks_view(ui, ctx, body);
+        } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "settings") {
+            self.render_settings_view(ui, ctx, body);
         } else if self.ext_view.as_ref().is_some_and(|view| view.extension_id == "sendfile") {
             // Polling degli esiti dei thread (scelta file e invio).
             if let Some(rx) = &self.send_pick_rx {
