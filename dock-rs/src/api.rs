@@ -17,6 +17,10 @@ pub const API_PREFIX: &str = "/api/v1";
 pub const POLL_INTERVAL: Duration = Duration::from_millis(700);
 /// Attesa iniziale del server prima di passare a NOKK di riserva.
 pub const FIRST_WAIT: Duration = Duration::from_secs(8);
+/// Indirizzo del server principale di NOKK (quello di Franz).
+pub const MAIN_SERVER: &str = "https://nokk.dpdns.org";
+/// Attesa massima del controllo di salute di un server.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Esito della richiesta: `Unreachable` se il server non si raggiunge o non
 /// risponde entro l'attesa iniziale; `Other` se ha risposto con un errore.
@@ -50,6 +54,9 @@ pub struct ApiConfig {
     pub board_id: String,
     /// Gettone di accesso alla bacheca di gruppo (nokk.board_token).
     pub board_token: String,
+    /// Server NOKK in ordine di priorità (`nokk.servers`). Vuoto: si usa
+    /// solo `base_url`.
+    pub servers: Vec<String>,
 }
 
 impl Default for ApiConfig {
@@ -61,12 +68,32 @@ impl Default for ApiConfig {
             timeout: Duration::from_secs(240),
             board_id: String::new(),
             board_token: String::new(),
+            servers: Vec::new(),
         }
     }
 }
 
+/// Toglie spazi e slash finali, scarta i vuoti e i doppioni mantenendo l'ordine.
+fn dedupe_servers(servers: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for value in servers {
+        let trimmed = value.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && !result.iter().any(|existing| existing == trimmed) {
+            result.push(trimmed.to_owned());
+        }
+    }
+    result
+}
+
+/// Senza `nokk.servers`: prima il server principale, poi il server in `base_url`
+/// (di solito quello locale).
+fn default_servers(base_url: &str) -> Vec<String> {
+    dedupe_servers([MAIN_SERVER.to_owned(), base_url.to_owned()])
+}
+
 impl ApiConfig {
-    /// Legge `nokk.base_url`, `nokk.api_key`, `nokk.mode` e `nokk.timeout`.
+    /// Legge `nokk.base_url`, `nokk.servers`, `nokk.api_key`, `nokk.mode` e
+    /// `nokk.timeout`.
     pub fn from_value(root: &Value) -> Self {
         let mut config = Self::default();
         let Some(nokk) = root.get("nokk").and_then(Value::as_object) else {
@@ -77,6 +104,16 @@ impl ApiConfig {
             if !trimmed.is_empty() {
                 config.base_url = trimmed.to_owned();
             }
+        }
+        if let Some(list) = nokk.get("servers").and_then(Value::as_array) {
+            config.servers = dedupe_servers(
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if config.servers.is_empty() {
+            config.servers = default_servers(&config.base_url);
         }
         if let Some(value) = nokk.get("api_key").and_then(Value::as_str) {
             config.api_key = value.trim().to_owned();
@@ -108,8 +145,21 @@ impl ApiConfig {
         }
     }
 
+    /// Server in ordine di priorità: `nokk.servers`, oppure solo `base_url`
+    /// se la lista non è stata impostata (per esempio nei test o nei file
+    /// vecchi senza sezione `nokk`).
+    pub fn servers_in_order(&self) -> Vec<String> {
+        if !self.servers.is_empty() {
+            dedupe_servers(self.servers.iter().cloned())
+        } else if !self.base_url.trim().is_empty() {
+            vec![self.base_url.trim().trim_end_matches('/').to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn configured(&self) -> bool {
-        !self.api_key.is_empty() && !self.base_url.is_empty()
+        !self.api_key.is_empty() && !self.servers_in_order().is_empty()
     }
 }
 
@@ -401,6 +451,24 @@ pub fn ask_ex(
     ask_ex_with_first_wait(config, FIRST_WAIT, text, image, history, on_event)
 }
 
+/// Vero se il server risponde a `/api/health` (un 2xx/3xx/4xx vuol dire che
+/// il server c'è; 5xx o nessuna risposta vuol dire che non è disponibile).
+fn server_healthy(server: &str, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
+    let agent = agent(timeout);
+    let url = format!("{}/api/health", server.trim_end_matches('/'));
+    matches!(
+        agent
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "nokk-dock-rs/0.1")
+            .call(),
+        Ok(response) if response.status().as_u16() < 500
+    )
+}
+
 pub(crate) fn ask_ex_with_first_wait(
     config: &ApiConfig,
     first_wait: Duration,
@@ -409,7 +477,8 @@ pub(crate) fn ask_ex_with_first_wait(
     history: &[(String, String)],
     on_event: &dyn Fn(AskEvent),
 ) -> Result<String, AskError> {
-    if config.base_url.trim().is_empty() {
+    let servers = config.servers_in_order();
+    if servers.is_empty() {
         return Err(AskError::Other(
             "Indica l'indirizzo di NOKK in dock.json.".to_owned(),
         ));
@@ -430,14 +499,51 @@ pub(crate) fn ask_ex_with_first_wait(
         payload.insert("mode".to_owned(), json!(config.mode.trim()));
     }
     let payload = Value::Object(payload);
-    let url = format!("{}{API_PREFIX}/chat", config.base_url);
     on_event(AskEvent::Status("NOKK sta pensando…".to_owned()));
+    let health_timeout = first_wait.min(HEALTH_TIMEOUT);
+    let mut unreachable_error = "NOKK non è raggiungibile: nessun server risponde.".to_owned();
+    for server in servers {
+        if !server_healthy(&server, health_timeout) {
+            continue;
+        }
+        match ask_on_server(
+            &first_agent,
+            &agent,
+            config,
+            &server,
+            &payload,
+            timeout,
+            on_event,
+        ) {
+            Ok(reply) => return Ok(reply),
+            Err(AskError::Unreachable(message)) => {
+                // Il server era sano al controllo ma è caduto durante la
+                // richiesta: si prova il successivo in ordine di priorità.
+                unreachable_error = message;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(AskError::Unreachable(unreachable_error))
+}
+
+/// Manda la richiesta di chat al server scelto e segue il job fino alla fine.
+fn ask_on_server(
+    first_agent: &ureq::Agent,
+    agent: &ureq::Agent,
+    config: &ApiConfig,
+    server: &str,
+    payload: &Value,
+    timeout: Duration,
+    on_event: &dyn Fn(AskEvent),
+) -> Result<String, AskError> {
+    let url = format!("{server}{API_PREFIX}/chat");
     let (status, body) = call(
-        &first_agent,
+        first_agent,
         "POST",
         &url,
         &config.api_key,
-        Some(&payload),
+        Some(payload),
     )
     .map_err(AskError::Unreachable)?;
     if status >= 400 {
@@ -452,19 +558,20 @@ pub(crate) fn ask_ex_with_first_wait(
         };
     };
     let job_id = job_id.trim_matches('"').to_owned();
-    wait_job(&agent, config, &job_id, timeout, on_event)
+    wait_job(agent, config, server, &job_id, timeout, on_event)
 }
 
 fn wait_job(
     agent: &ureq::Agent,
     config: &ApiConfig,
+    server: &str,
     job_id: &str,
     timeout: Duration,
     on_event: &dyn Fn(AskEvent),
 ) -> Result<String, AskError> {
     let deadline = Instant::now() + timeout;
     let mut last_partial = String::new();
-    let url = format!("{}{API_PREFIX}/jobs/{job_id}", config.base_url);
+    let url = format!("{server}{API_PREFIX}/jobs/{job_id}");
     while Instant::now() < deadline {
         let (status, body) = call(agent, "GET", &url, &config.api_key, None)
             .map_err(AskError::Unreachable)?;
@@ -582,52 +689,109 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::Arc;
 
-    /// Server usa-e-getta: risponde alle richieste con le risposte in coda.
+    /// Legge una richiesta HTTP dal flusso (intestazioni e corpo).
+    fn read_request(stream: &std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            request.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut length = 0usize;
+        for header in request.lines() {
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut payload = vec![0u8; length];
+        if length > 0 {
+            use std::io::Read;
+            let _ = reader.read_exact(&mut payload);
+        }
+        request.push_str(&String::from_utf8_lossy(&payload));
+        request
+    }
+
+    fn write_response(mut stream: std::net::TcpStream, status: u16, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    /// Server usa-e-getta: `GET /api/health` risponde sempre 200; le altre
+    /// richieste consumano le risposte in coda.
     fn serve(responses: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
         let responses = Arc::new(responses);
         std::thread::spawn(move || {
-            for (status, body) in responses.iter() {
+            let mut next = 0usize;
+            while next < responses.len() {
                 let Ok((stream, _)) = listener.accept() else {
                     return;
                 };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    request.push_str(&line);
-                    if line == "\r\n" {
-                        break;
-                    }
+                let request = read_request(&stream);
+                let first_line = request.lines().next().unwrap_or_default().to_owned();
+                if first_line.starts_with("GET /api/health ") {
+                    write_response(stream, 200, r#"{"ok":true}"#);
+                    continue;
                 }
-                let mut length = 0usize;
-                for header in request.lines() {
-                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut payload = vec![0u8; length];
-                if length > 0 {
-                    use std::io::Read;
-                    reader.read_exact(&mut payload).unwrap();
-                }
-                request.push_str(&String::from_utf8_lossy(&payload));
+                let (status, body) = responses[next];
+                next += 1;
                 let _ = tx.send(request);
-                let mut stream = stream;
-                let response = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+                write_response(stream, status, body);
             }
         });
         (format!("http://127.0.0.1:{port}"), rx)
+    }
+
+    /// Server con salute comandabile: `/api/health` dà 200 se `healthy` è
+    /// vero, altrimenti 503; alla chat risponde con `reply`.
+    fn serve_switchable(
+        healthy: Arc<std::sync::atomic::AtomicBool>,
+        reply: &'static str,
+    ) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || loop {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let request = read_request(&stream);
+            let first_line = request.lines().next().unwrap_or_default().to_owned();
+            if first_line.starts_with("GET /api/health ") {
+                if healthy.load(std::sync::atomic::Ordering::Relaxed) {
+                    write_response(stream, 200, r#"{"ok":true}"#);
+                } else {
+                    write_response(stream, 503, r#"{"error":"giu"}"#);
+                }
+            } else if first_line.starts_with("POST /api/v1/chat ") {
+                let _ = tx.send(request);
+                write_response(stream, 200, &format!(r#"{{"reply":"{reply}"}}"#));
+            } else {
+                write_response(stream, 404, r#"{"error":"non trovato"}"#);
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), rx)
+    }
+
+    /// Indirizzo di una porta locale chiusa: si rifiuta la connessione.
+    fn closed_base() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
     }
 
     fn config(base: String) -> ApiConfig {
@@ -747,6 +911,107 @@ mod tests {
     fn connection_error_is_unreachable_for_the_fallback() {
         let config = ApiConfig {
             base_url: "http://127.0.0.1:1".to_owned(),
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let error = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap_err();
+        assert!(error.is_unreachable(), "{error:?}");
+    }
+
+    #[test]
+    fn servers_use_main_then_configured_base_url() {
+        let root: Value = serde_json::from_str(
+            r#"{"nokk":{"base_url":"http://127.0.0.1:8000/","api_key":"k"}}"#,
+        )
+        .unwrap();
+        let config = ApiConfig::from_value(&root);
+        assert_eq!(
+            config.servers,
+            vec![MAIN_SERVER.to_owned(), "http://127.0.0.1:8000".to_owned()]
+        );
+    }
+
+    #[test]
+    fn explicit_servers_keep_priority_without_duplicates() {
+        let root: Value = serde_json::from_str(
+            r#"{"nokk":{"base_url":"http://127.0.0.1:8000","api_key":"k","servers":[" https://nokk.dpdns.org/ ","http://127.0.0.1:8000/","https://nokk.dpdns.org"]}}"#,
+        )
+        .unwrap();
+        let config = ApiConfig::from_value(&root);
+        assert_eq!(
+            config.servers,
+            vec![
+                "https://nokk.dpdns.org".to_owned(),
+                "http://127.0.0.1:8000".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn main_server_is_preferred_when_it_is_healthy() {
+        let (main, _main_requests) = serve(vec![(200, r#"{"reply":"Dal principale."}"#)]);
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Dal locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![main, local],
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let reply = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(reply, "Dal principale.");
+        assert!(local_requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn unreachable_main_uses_the_local_server() {
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Dal locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![closed_base(), local],
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let reply = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(reply, "Dal locale.");
+        assert!(local_requests.recv().unwrap().starts_with("POST /api/v1/chat "));
+    }
+
+    #[test]
+    fn dock_returns_to_main_when_it_is_back() {
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (main, main_requests) = serve_switchable(healthy.clone(), "Principale di nuovo.");
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![main, local],
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let first = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(first, "Locale.");
+        assert!(local_requests.try_recv().is_ok());
+        healthy.store(true, std::sync::atomic::Ordering::Relaxed);
+        let second = ask(&config, "Ciao", None, &[], &|_event| {}).unwrap();
+        assert_eq!(second, "Principale di nuovo.");
+        assert!(main_requests.recv().unwrap().starts_with("POST /api/v1/chat "));
+    }
+
+    #[test]
+    fn http_error_does_not_switch_to_the_next_server() {
+        let (main, _main_requests) = serve(vec![(503, r#"{"error":"provider giu"}"#)]);
+        let (local, local_requests) = serve(vec![(200, r#"{"reply":"Locale."}"#)]);
+        let config = ApiConfig {
+            servers: vec![main, local],
+            api_key: "nokk_test".to_owned(),
+            ..ApiConfig::default()
+        };
+        let error = ask_ex(&config, "Ciao", None, &[], &|_event| {}).unwrap_err();
+        assert!(!error.is_unreachable(), "{error:?}");
+        assert!(error.message().contains("provider giu"), "{error:?}");
+        assert!(local_requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn all_servers_down_is_unreachable_for_the_fallback() {
+        let config = ApiConfig {
+            servers: vec![closed_base(), closed_base()],
             api_key: "nokk_test".to_owned(),
             ..ApiConfig::default()
         };

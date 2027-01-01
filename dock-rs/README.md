@@ -639,7 +639,8 @@ configurazione del dock.
 
 | Chiave | Default | Uso |
 | --- | --- | --- |
-| `nokk.base_url` | `http://127.0.0.1:8000` | indirizzo di NOKK (slash finali tolti) |
+| `nokk.base_url` | `http://127.0.0.1:8000` | indirizzo di NOKK di ripiego (di solito il server locale), usato come secondo server quando manca `nokk.servers` (slash finali tolti) |
+| `nokk.servers` | `https://nokk.dpdns.org`, poi `nokk.base_url` | server NOKK in ordine di priorità, dal preferito al ripiego; niente doppioni. Prima di ogni domanda in «Chiedi a NOKK» si controlla `GET {server}/api/health` con attesa breve (2 s): si usa il primo server che risponde e si torna al primo appena torna raggiungibile. Se un server non si raggiunge o non risponde, si passa al successivo; un errore HTTP (per esempio 502/503) non fa cambiare server |
 | `nokk.api_key` | vuoto | header `X-API-Key`; senza chiave la finestra lo dice e non invia |
 | `nokk.mode` | vuoto | modalità passata nel payload (`codice`, `studio`, `analista`) |
 | `nokk.timeout` | `240` | secondi massimi di attesa per l'intera richiesta (30–900) |
@@ -688,6 +689,14 @@ mancante» nel footer. La chiave non finisce mai nei log.
 
 ## Come funziona la richiesta
 
+0. Prima della domanda si provano i server di `nokk.servers` (se manca:
+   `https://nokk.dpdns.org` e poi `nokk.base_url`) in ordine di priorità con
+   `GET {server}/api/health` e attesa breve (2 s). Si usa il primo che risponde;
+   se durante la richiesta diventa irraggiungibile si prova il successivo. Un
+   errore HTTP (401, 502/503…) non fa cambiare server. Ogni nuova domanda
+   ricomincia dal primo server, così si torna al principale appena torna
+   raggiungibile. Non ci sono controlli in sottofondo: nessun rallentamento
+   durante i giochi.
 1. `POST {base_url}/api/v1/chat` con `{"messages": […], "mode": …}` e l'header
    `X-API-Key`; la cronologia (ultimi 6 scambi) precede la nuova domanda, e
    l'allegato viaggia come `attachments: [{kind, name, mime_type, data(base64)}]`.
@@ -701,11 +710,12 @@ mancante» nel footer. La chiave non finisce mai nei log.
 
 ## NOKK di riserva
 
-Se il server NOKK è spento, non si raggiunge o non risponde entro 8 secondi
-all'avvio della richiesta, e la sezione `fallback` ha una chiave, la finestra
-«Chiedi a NOKK» risponde con OpenRouter e mostra l'etichetta «NOKK di
-riserva». Se il server risponde con un errore HTTP (per esempio 401 o 502/503)
-non si passa alla riserva. La riserva manda solo testo (`POST
+Se nessun server NOKK della lista si raggiunge, non risponde entro 8 secondi
+all'avvio della richiesta (o l'attesa breve del controllo di salute), e la
+sezione `fallback` ha una chiave, la finestra «Chiedi a NOKK» risponde con
+OpenRouter e mostra l'etichetta «NOKK di riserva». Se un server risponde con
+un errore HTTP (per esempio 401 o 502/503) non si passa al server successivo
+né alla riserva. La riserva manda solo testo (`POST
 {provider_url}` con `Authorization: Bearer`, `max_tokens: 800`): niente
 screenshot, niente comandi desktop e niente approvazioni; le domande a voce
 funzionano in riserva solo se il server vocale locale (`voice.stt_url`,
@@ -855,7 +865,7 @@ si accende da `Comportamento → Avvio con Windows`.
 cargo test
 ```
 
-Duecentoventicinque test coprono la parte senza interfaccia: store delle
+Duecentoottantatré test coprono la parte senza interfaccia: priorità dei server NOKK e controllo di salute (server principale preferito, ripiego sul locale, ritorno automatico al principale, errore HTTP senza cambio server, tutti i server giù per la riserva), store delle
 estensioni (voci, download controllati, installazione e sostituzione con
 conferma, «Ricarica elenco», errori), ricevuti (parsing di
 `ricevuti.json` con tutti i tipi, file assente o rotto, percorso configurabile,
